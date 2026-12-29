@@ -277,16 +277,7 @@ fun AppendZeros(dst: List[U8], count: I64) {
 	if count <= 0 {
 		return
 	}
-	let zeros = Array[U8, 4096].Zero()
-	let zSlice = zeros.AsSlice()
-	var rem = count
-	for rem >= 4096 {
-		dst.AppendSlice(zSlice)
-		rem -= 4096
-	}
-	if rem > 0 {
-		dst.AppendSlice(zSlice[0..rem])
-	}
+	storage.EnsureListLen(dst, dst.Len() + count)
 }
 
 def ErasureStore {
@@ -652,34 +643,28 @@ def ErasureStore {
 
 	// --- Object Operations (k=4, m=2 RS + Bit-Rot Detection & Self-Healing) ---
 
-	internal fun CommitPreparedShards(
+	internal fun CommitPreparedShardSlices(
 		self,
 		bucket: String,
 		key: String,
 		size: I64,
 		shardSize: I64,
-		shardLists: List[List[U8]],
+		shardSlices: Slice[Slice[U8]],
 		ct: String,
 		etag: String,
 		crc32c: U32,
 		opts: PutObjectOptions,
 		now: I64,
 	) -> ObjectMeta ! s3_core.S3Error {
-		let shardSlices = List[Slice[U8]].WithCapacity(RS_TOTAL_SHARDS)
-		var s: I64 = 0
-		for s < RS_TOTAL_SHARDS {
-			shardSlices.Push(shardLists[s].AsSlice())
-			s += 1
-		}
-		match self.encoder.Encode(shardSlices.AsSlice()) {
+		match self.encoder.Encode(shardSlices) {
 			.Ok(_) => {}
 			.Err(e) => return .Err(s3_core.S3Error.Internal("RS encode failed: " + e.ToString()))
 		}
 
 		let shardHashes = List[String].WithCapacity(RS_TOTAL_SHARDS)
-		s = 0
+		var s: I64 = 0
 		for s < RS_TOTAL_SHARDS {
-			shardHashes.Push(hash.Sha256Hex(shardLists[s].AsSlice()))
+			shardHashes.Push(hash.Sha256Hex(shardSlices[s]))
 			s += 1
 		}
 
@@ -704,7 +689,7 @@ def ErasureStore {
 		var writtenDisks: I64 = 0
 		s = 0
 		for s < RS_TOTAL_SHARDS {
-			let shardOk = AtomicWriteBytes(self.ShardPath(s, bucket, key), shardLists[s].AsSlice()).IsOk()
+			let shardOk = AtomicWriteBytes(self.ShardPath(s, bucket, key), shardSlices[s]).IsOk()
 			let metaOk = AtomicWriteText(self.MetaPath(s, bucket, key), metaJson).IsOk()
 			if shardOk && metaOk {
 				writtenDisks += 1
@@ -730,6 +715,28 @@ def ErasureStore {
 		}
 		guard.Unlock()
 		.Ok(meta)
+	}
+
+	internal fun CommitPreparedShards(
+		self,
+		bucket: String,
+		key: String,
+		size: I64,
+		shardSize: I64,
+		shardLists: List[List[U8]],
+		ct: String,
+		etag: String,
+		crc32c: U32,
+		opts: PutObjectOptions,
+		now: I64,
+	) -> ObjectMeta ! s3_core.S3Error {
+		let shardSlices = List[Slice[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			shardSlices.Push(shardLists[s].AsSlice())
+			s += 1
+		}
+		self.CommitPreparedShardSlices(bucket, key, size, shardSize, shardSlices.AsSlice(), ct, etag, crc32c, opts, now)
 	}
 
 	/// Encodes `data` into 4 data + 2 parity Reed-Solomon shards, computes per-shard SHA-256 digests,
@@ -764,24 +771,31 @@ def ErasureStore {
 			(size + RS_DATA_SHARDS - 1) / RS_DATA_SHARDS
 		}
 
-		// Allocate 6 equal-size shards (4 data + 2 parity) via bulk slice copies + chunked zero padding.
+		// Zero-copy slice full data shards directly from `dataSlice`; only allocate padded tail & 2 parity shards.
 		let dataSlice = data.AsSlice()
-		let shardLists = List[List[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		let ownedBufs = List[List[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		let shardSlices = List[Slice[U8]].WithCapacity(RS_TOTAL_SHARDS)
 		var s: I64 = 0
 		for s < RS_TOTAL_SHARDS {
-			let buf = List[U8].WithCapacity(shardSize)
 			if s < RS_DATA_SHARDS {
 				let start = s * shardSize
-				if start < size {
-					let rawEnd = start + shardSize
-					let end = if rawEnd < size { rawEnd } else { size }
-					buf.AppendSlice(dataSlice[start..end])
+				if start <= size && size - start >= shardSize {
+					shardSlices.Push(dataSlice[start..start + shardSize])
+				} else {
+					let buf = List[U8].WithCapacity(shardSize)
+					if start < size {
+						buf.AppendSlice(dataSlice[start..size])
+					}
+					storage.EnsureListLen(buf, shardSize)
+					shardSlices.Push(buf.AsSlice())
+					ownedBufs.Push(buf)
 				}
-				AppendZeros(buf, shardSize - buf.Len())
 			} else {
-				AppendZeros(buf, shardSize)
+				let buf = List[U8].WithCapacity(shardSize)
+				storage.EnsureListLen(buf, shardSize)
+				shardSlices.Push(buf.AsSlice())
+				ownedBufs.Push(buf)
 			}
-			shardLists.Push(buf)
 			s += 1
 		}
 
@@ -802,7 +816,20 @@ def ErasureStore {
 			"\"" + hash.Sha256Hex(dataSlice) + "\""
 		}
 		let crc32c = storage.Crc32c(dataSlice)
-		let meta = try self.CommitPreparedShards(bucket, key, size, shardSize, shardLists, ct, etag, crc32c, opts, now)
+		let meta = try self.CommitPreparedShardSlices(
+			bucket,
+			key,
+			size,
+			shardSize,
+			shardSlices.AsSlice(),
+			ct,
+			etag,
+			crc32c,
+			opts,
+			now,
+		)
+		// Keep `ownedBufs` live across `CommitPreparedShardSlices`.
+		_ = ownedBufs.Len()
 		if oldEtag.Len() > 0 && oldEtag != meta.etag {
 			_ = fs.Remove(self.StagedObjectPath(bucket, key, oldEtag))
 		}
@@ -985,11 +1012,7 @@ def ErasureStore {
 			}
 			if !isGood {
 				buf = List[U8].WithCapacity(shardSize)
-				var j: I64 = 0
-				for j < shardSize {
-					buf.Push(0u8)
-					j += 1
-				}
+				storage.EnsureListLen(buf, shardSize)
 			}
 			shardLists.Push(buf)
 			present.Push(isGood)

@@ -3,10 +3,12 @@
 
 @file:When(BuildTarget.IS_TEST)
 
+import erasure
 import lin_s3.storage
 import smart_http
 import std.http
 import std.testing
+import storage as storage_eng
 
 @Bench
 fun BenchSigV4SignAndVerify(b: ^testing.Bench) {
@@ -68,5 +70,40 @@ fun BenchSmartHttpS3IngressConnEngineZeroize(b: ^testing.Bench) {
 			*emitted = *emitted + out.Len()
 		}
 		b.Keep(*emitted + step.requestsCompleted)
+	}
+}
+
+@Bench
+fun BenchErasure4_2EncodeAndCrc32c1MB(b: ^testing.Bench) {
+	let enc = match erasure.RsEncoder.New(4, 2) {
+		.Ok(e) => e
+		.Err(_) => panic "encoder init failed"
+	}
+	let size: I64 = 1048576
+	let shardSize: I64 = size / 4
+	let payload = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		payload.Push((i * 31 + 17 & 0xFF) as U8)
+		i += 1
+	}
+	let dataSlice = payload.AsSlice()
+	let p4 = List[U8].WithCapacity(shardSize)
+	let p5 = List[U8].WithCapacity(shardSize)
+	storage_eng.EnsureListLen(p4, shardSize)
+	storage_eng.EnsureListLen(p5, shardSize)
+	let views: List[Slice[U8]] = [
+		dataSlice[0..shardSize],
+		dataSlice[shardSize..shardSize * 2],
+		dataSlice[shardSize * 2..shardSize * 3],
+		dataSlice[shardSize * 3..size],
+		p4.AsSlice(),
+		p5.AsSlice(),
+	]
+	b.SetBytes(size)
+	b.Iter { =>
+		let crc = storage_eng.Crc32c(dataSlice)
+		_ = enc.Encode(views.AsSlice())
+		b.Keep(crc as I64 + p4[0] as I64)
 	}
 }

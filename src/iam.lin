@@ -131,9 +131,12 @@ fun EncryptIamSecretHex(
 		.Ok(b) => b
 		.Err(e) => return .Err(S3Error.Internal("CSPRNG failed for IAM WAL nonce: " + e.ToString()))
 	}
-	let cipher = match crypto.AesGcm.New(key) {
+	var cipher = match crypto.AesGcm.New(key) {
 		.Ok(c) => c
 		.Err(e) => return .Err(S3Error.Internal("IAM WAL AES-256-GCM init failed: " + e.ToString()))
+	}
+	defer {
+		cipher.Zeroize()
 	}
 	let aad = op + "|" + accessKey
 	let ct = match cipher.Seal(nonce.AsSlice(), secretKey.Bytes(), aad.Bytes()) {
@@ -158,9 +161,12 @@ fun DecryptIamSecretHex(
 		.Ok(b) => b
 		.Err(_) => return .Err(S3Error.Internal("iam.wal corrupt secret ciphertext hex"))
 	}
-	let cipher = match crypto.AesGcm.New(key) {
+	var cipher = match crypto.AesGcm.New(key) {
 		.Ok(c) => c
 		.Err(e) => return .Err(S3Error.Internal("IAM WAL AES-256-GCM init failed: " + e.ToString()))
+	}
+	defer {
+		cipher.Zeroize()
 	}
 	let aad = op + "|" + accessKey
 	let pt = match cipher.Open(nonce.AsSlice(), ct.AsSlice(), aad.Bytes()) {

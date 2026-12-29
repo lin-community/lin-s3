@@ -1,0 +1,713 @@
+//! Complete S3-compatible HTTP API server, Prometheus metrics, health endpoints,
+//! Range (206/416), If-None-Match (304), WORM Object Lock, Multipart Upload, and XML codecs.
+
+import prometheus
+import std.http
+import std.strings
+import std.time
+import uuid
+import xml
+
+/// Configuration for `S3Server`.
+pub struct S3ServerConfig {
+	pub dataDir: String = "./data"
+	pub region: String = "us-east-1"
+	pub iam: IamBootstrapConfig = IamBootstrapConfig{}
+	/// Automatically rewrite repaired RS shards during `GetObject` when 1..2 shards are damaged.
+	pub autoHealOnRead: Bool = true
+}
+
+/// Prometheus metrics bundle exposed at `/metrics`.
+pub struct S3Metrics {
+	pub registry: prometheus.Registry
+	pub requestsTotal: prometheus.Counter
+	pub bytesWrittenTotal: prometheus.Counter
+	pub bytesReadTotal: prometheus.Counter
+	pub healsTotal: prometheus.Counter
+	pub bucketsGauge: prometheus.Gauge
+	pub healthyDisksGauge: prometheus.Gauge
+}
+
+fun InitS3Metrics() -> S3Metrics ! S3Error {
+	let reg = prometheus.Registry.New()
+	let reqTotal = match reg.Counter("lin_s3_requests_total", "Total HTTP requests processed by lin-s3") {
+		.Ok(c) => c
+		.Err(e) => return .Err(S3Error.Internal("prometheus counter init failed: " + e.ToString()))
+	}
+	let bytesWritten = match reg.Counter("lin_s3_bytes_written_total", "Total object bytes written to erasure store") {
+		.Ok(c) => c
+		.Err(e) => return .Err(S3Error.Internal("prometheus counter init failed: " + e.ToString()))
+	}
+	let bytesRead = match reg.Counter("lin_s3_bytes_read_total", "Total object bytes served by erasure store") {
+		.Ok(c) => c
+		.Err(e) => return .Err(S3Error.Internal("prometheus counter init failed: " + e.ToString()))
+	}
+	let heals = match reg.Counter("lin_s3_heals_total", "Total erasure shards healed via Reed-Solomon") {
+		.Ok(c) => c
+		.Err(e) => return .Err(S3Error.Internal("prometheus counter init failed: " + e.ToString()))
+	}
+	let bucketsGauge = match reg.Gauge("lin_s3_buckets_count", "Current number of S3 buckets") {
+		.Ok(g) => g
+		.Err(e) => return .Err(S3Error.Internal("prometheus gauge init failed: " + e.ToString()))
+	}
+	let disksGauge = match reg.Gauge("lin_s3_healthy_disks", "Number of online erasure disks (out of 6)") {
+		.Ok(g) => g
+		.Err(e) => return .Err(S3Error.Internal("prometheus gauge init failed: " + e.ToString()))
+	}
+	.Ok(S3Metrics{
+		registry: reg
+		requestsTotal: reqTotal
+		bytesWrittenTotal: bytesWritten
+		bytesReadTotal: bytesRead
+		healsTotal: heals
+		bucketsGauge: bucketsGauge
+		healthyDisksGauge: disksGauge
+	})
+}
+
+/// Core S3 object storage server tying together `ErasureStore`, `IamManager`, `MultipartManager`,
+/// `S3Metrics`, and the `loom_ui` Web Console (`/_console/*`).
+pub struct S3Server {
+	pub region: String
+	pub autoHealOnRead: Bool
+	pub store: ErasureStore
+	pub iam: IamManager
+	pub multipart: MultipartManager
+	pub metrics: S3Metrics
+}
+
+// --- RFC 7233 Byte Range Parser ---
+
+/// Parsed inclusive byte range `[start, end]` within an object of length `totalSize`.
+pub struct ByteRange {
+	pub start: I64
+	pub end: I64
+}
+
+/// Parses an HTTP `Range: bytes=...` header against `totalSize`, returning `416 InvalidRange` if invalid.
+pub fun ParseHttpByteRange(rangeHeader: String, totalSize: I64) -> ByteRange ! S3Error {
+	let h = rangeHeader.Trim()
+	if !h.StartsWith("bytes=") {
+		return .Err(S3Error.InvalidRange("unsupported range unit"))
+	}
+	let spec = h.Slice(6, h.Len()).Trim()
+	if spec.Len() == 0 || spec.Contains(",") {
+		return .Err(S3Error.InvalidRange("multi-range or empty range is not supported"))
+	}
+	if totalSize <= 0 {
+		return .Err(S3Error.InvalidRange("range cannot be satisfied for empty object"))
+	}
+	var dashIdx: I64 = -1
+	var i: I64 = 0
+	for i < spec.Len() {
+		if spec.ByteAt(i) == b'-' {
+			dashIdx = i
+			break
+		}
+		i += 1
+	}
+	if dashIdx < 0 {
+		return .Err(S3Error.InvalidRange("malformed byte range"))
+	}
+	let left = spec.Slice(0, dashIdx).Trim()
+	let right = spec.Slice(dashIdx + 1, spec.Len()).Trim()
+
+	if left.Len() == 0 {
+		// Suffix range: bytes=-N
+		if right.Len() == 0 {
+			return .Err(S3Error.InvalidRange("empty suffix range"))
+		}
+		let suffix = ParseFixedDigits(right, 0, right.Len()) ?? -1
+		if suffix <= 0 {
+			return .Err(S3Error.InvalidRange("invalid suffix length"))
+		}
+		let start = if suffix >= totalSize {
+			0
+		} else {
+			totalSize - suffix
+		}
+		return .Ok(ByteRange{ start: start; end: totalSize - 1 })
+	}
+
+	let start = ParseFixedDigits(left, 0, left.Len()) ?? -1
+	if start < 0 || start >= totalSize {
+		return .Err(S3Error.InvalidRange("range start exceeds object size"))
+	}
+	if right.Len() == 0 {
+		return .Ok(ByteRange{ start: start; end: totalSize - 1 })
+	}
+	let rawEnd = ParseFixedDigits(right, 0, right.Len()) ?? -1
+	if rawEnd < start {
+		return .Err(S3Error.InvalidRange("range end precedes range start"))
+	}
+	let clampedEnd = if rawEnd >= totalSize {
+		totalSize - 1
+	} else {
+		rawEnd
+	}
+	.Ok(ByteRange{ start: start; end: clampedEnd })
+}
+
+// --- Strict XML Response Builders (100% via `xml.XmlWriter`) ---
+
+fun XmlTag(var w: xml.XmlWriter, name: String, text: String) {
+	_ = w.StartElementNoAttrs(name)
+	_ = w.WriteText(text)
+	_ = w.EndElement()
+}
+
+/// Renders AWS S3 `<ListAllMyBucketsResult>` XML strictly via `xml.XmlWriter`.
+pub fun RenderListBucketsXml(buckets: List[BucketMeta]) -> String {
+	var w = xml.XmlWriter.New()
+	_ = w.WriteXmlDecl()
+	_ = w.StartElement(
+		"ListAllMyBucketsResult",
+		[xml.XmlAttribute{ name: "xmlns"; value: "http://s3.amazonaws.com/doc/2006-03-01/" }],
+	)
+	_ = w.StartElementNoAttrs("Owner")
+	XmlTag(var w, "ID", "lin-s3")
+	XmlTag(var w, "DisplayName", "lin-s3")
+	_ = w.EndElement()
+	_ = w.StartElementNoAttrs("Buckets")
+	for b in buckets {
+		_ = w.StartElementNoAttrs("Bucket")
+		XmlTag(var w, "Name", b.name)
+		XmlTag(var w, "CreationDate", b.createdAtIso)
+		_ = w.EndElement()
+	}
+	_ = w.EndElement()
+	_ = w.EndElement()
+	w.Finish() ?? ""
+}
+
+/// Renders AWS S3 `<ListBucketResult>` (`ListObjectsV2`) XML strictly via `xml.XmlWriter`.
+pub fun RenderListObjectsV2Xml(res: ListObjectsResult) -> String {
+	var w = xml.XmlWriter.New()
+	_ = w.WriteXmlDecl()
+	_ = w.StartElement(
+		"ListBucketResult",
+		[xml.XmlAttribute{ name: "xmlns"; value: "http://s3.amazonaws.com/doc/2006-03-01/" }],
+	)
+	XmlTag(var w, "Name", res.bucket)
+	XmlTag(var w, "Prefix", res.prefix)
+	if res.delimiter.Len() > 0 {
+		XmlTag(var w, "Delimiter", res.delimiter)
+	}
+	XmlTag(var w, "KeyCount", (res.contents.Len() + res.commonPrefixes.Len()).ToString())
+	XmlTag(var w, "MaxKeys", res.maxKeys.ToString())
+	XmlTag(var w, "IsTruncated", if res.isTruncated { "true" } else { "false" })
+	if res.isTruncated && res.nextContinuationToken.Len() > 0 {
+		XmlTag(var w, "NextContinuationToken", res.nextContinuationToken)
+	}
+	for obj in res.contents {
+		_ = w.StartElementNoAttrs("Contents")
+		XmlTag(var w, "Key", obj.key)
+		XmlTag(var w, "LastModified", obj.lastModifiedIso)
+		XmlTag(var w, "ETag", obj.etag)
+		XmlTag(var w, "Size", obj.size.ToString())
+		XmlTag(var w, "StorageClass", "STANDARD")
+		_ = w.EndElement()
+	}
+	for cp in res.commonPrefixes {
+		_ = w.StartElementNoAttrs("CommonPrefixes")
+		XmlTag(var w, "Prefix", cp)
+		_ = w.EndElement()
+	}
+	_ = w.EndElement()
+	w.Finish() ?? ""
+}
+
+/// Renders `<InitiateMultipartUploadResult>` XML strictly via `xml.XmlWriter`.
+pub fun RenderInitiateMultipartXml(bucket: String, key: String, uploadId: String) -> String {
+	var w = xml.XmlWriter.New()
+	_ = w.WriteXmlDecl()
+	_ = w.StartElement(
+		"InitiateMultipartUploadResult",
+		[xml.XmlAttribute{ name: "xmlns"; value: "http://s3.amazonaws.com/doc/2006-03-01/" }],
+	)
+	XmlTag(var w, "Bucket", bucket)
+	XmlTag(var w, "Key", key)
+	XmlTag(var w, "UploadId", uploadId)
+	_ = w.EndElement()
+	w.Finish() ?? ""
+}
+
+/// Renders `<CompleteMultipartUploadResult>` XML strictly via `xml.XmlWriter`.
+pub fun RenderCompleteMultipartXml(bucket: String, key: String, etag: String) -> String {
+	var w = xml.XmlWriter.New()
+	_ = w.WriteXmlDecl()
+	_ = w.StartElement(
+		"CompleteMultipartUploadResult",
+		[xml.XmlAttribute{ name: "xmlns"; value: "http://s3.amazonaws.com/doc/2006-03-01/" }],
+	)
+	XmlTag(var w, "Location", "/" + bucket + "/" + key)
+	XmlTag(var w, "Bucket", bucket)
+	XmlTag(var w, "Key", key)
+	XmlTag(var w, "ETag", etag)
+	_ = w.EndElement()
+	w.Finish() ?? ""
+}
+
+// --- HTTP Response Helpers ---
+
+fun ReasonText(status: I64) -> String {
+	match status {
+		200 => "OK"
+		204 => "No Content"
+		206 => "Partial Content"
+		302 => "Found"
+		304 => "Not Modified"
+		400 => "Bad Request"
+		401 => "Unauthorized"
+		403 => "Forbidden"
+		404 => "Not Found"
+		405 => "Method Not Allowed"
+		409 => "Conflict"
+		416 => "Range Not Satisfiable"
+		500 => "Internal Server Error"
+		503 => "Service Unavailable"
+		_ => "OK"
+	}
+}
+
+fun XmlResponse(status: I64, body: String, requestId: String) -> http.Response {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Content-Type", "application/xml; charset=utf-8")
+	hdrs.Set("x-amz-request-id", requestId)
+	hdrs.Set("Server", "lin-s3/0.1.0")
+	http.Response{
+		status: status
+		statusText: ReasonText(status)
+		headers: hdrs
+		body: body
+	}
+}
+
+fun ErrorXmlResponse(err: S3Error, requestId: String) -> http.Response {
+	XmlResponse(err.status, err.ToXml(requestId), requestId)
+}
+
+fun EmptyResponse(status: I64, requestId: String) -> http.Response {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("x-amz-request-id", requestId)
+	hdrs.Set("Server", "lin-s3/0.1.0")
+	http.Response{
+		status: status
+		statusText: ReasonText(status)
+		headers: hdrs
+		body: ""
+	}
+}
+
+fun ParsePutOptionsFromHeaders(headers: Map[String, String]) -> PutObjectOptions ! S3Error {
+	let ct = LookupHeaderCI(headers, "content-type") ?? ""
+	let customMeta: Map[String, String] = [:]
+	for k, v in headers {
+		let lk = k.ToAsciiLower()
+		if lk.StartsWith("x-amz-meta-") && lk.Len() > 11 {
+			customMeta.Set(lk.Slice(11, lk.Len()), v.Trim())
+		}
+	}
+	let lockMode = (LookupHeaderCI(headers, "x-amz-object-lock-mode") ?? "").Trim().ToAsciiUpper()
+	let retainIso = (LookupHeaderCI(headers, "x-amz-object-lock-retain-until-date") ?? "").Trim()
+	var retainUnix: I64 = 0
+	if lockMode.Len() > 0 || retainIso.Len() > 0 {
+		if lockMode != "GOVERNANCE" && lockMode != "COMPLIANCE" {
+			return .Err(S3Error.BadRequest("InvalidArgument", "x-amz-object-lock-mode must be GOVERNANCE or COMPLIANCE"))
+		}
+		if retainIso.Len() == 0 {
+			return .Err(S3Error.BadRequest("InvalidArgument", "x-amz-object-lock-retain-until-date is required"))
+		}
+		retainUnix = try ParseIso8601Utc(retainIso)
+	}
+	.Ok(PutObjectOptions{
+		contentType: ct
+		customMeta: customMeta
+		retainUntilUnix: retainUnix
+		lockMode: lockMode
+	})
+}
+
+fun SplitBucketAndKey(rawPath: String) -> struct(String, String) ! S3Error {
+	// Reject raw path containing backslashes or encoded traversal segments before decoding.
+	let decoded = PercentDecode(rawPath, false)
+	if decoded.Len() == 0 || decoded == "/" {
+		return .Ok(.("", ""))
+	}
+	let trimmed = if decoded.ByteAt(0) == b'/' {
+		decoded.Slice(1, decoded.Len())
+	} else {
+		decoded
+	}
+	if trimmed.Len() == 0 {
+		return .Ok(.("", ""))
+	}
+	var slashIdx: I64 = -1
+	var i: I64 = 0
+	for i < trimmed.Len() {
+		if trimmed.ByteAt(i) == b'/' {
+			slashIdx = i
+			break
+		}
+		i += 1
+	}
+	if slashIdx < 0 {
+		return .Ok(.(trimmed, ""))
+	}
+	let bucket = trimmed.Slice(0, slashIdx)
+	let key = trimmed.Slice(slashIdx + 1, trimmed.Len())
+	.Ok(.(bucket, key))
+}
+
+fun IfNoneMatchMatches(headerVal: String, etag: String) -> Bool {
+	let h = headerVal.Trim()
+	if h == "*" {
+		return true
+	}
+	let normEtag = NormalizeEtagToken(etag)
+	let parts = SplitByChar(h, b',')
+	for p in parts {
+		if NormalizeEtagToken(p) == normEtag {
+			return true
+		}
+	}
+	false
+}
+
+def S3Server {
+	/// Opens an `S3Server` backed by `ErasureStore`, `IamManager`, `MultipartManager`, and `S3Metrics`.
+	pub fun New(cfg: S3ServerConfig) -> S3Server ! S3Error {
+		let store = try ErasureStore.Open(cfg.dataDir)
+		let iam = try IamManager.New(cfg.dataDir, cfg.iam)
+		let mp = try MultipartManager.Open(cfg.dataDir)
+		let metrics = try InitS3Metrics()
+		let srv = S3Server{
+			region: if cfg.region.Len() > 0 {
+				cfg.region
+			} else {
+				"us-east-1"
+			}
+			autoHealOnRead: cfg.autoHealOnRead
+			store: store
+			iam: iam
+			multipart: mp
+			metrics: metrics
+		}
+		srv.RefreshGauges()
+		.Ok(srv)
+	}
+
+	/// Refreshes Prometheus bucket count and healthy disk count gauges.
+	pub fun RefreshGauges(self) {
+		let summary = self.store.StorageSummary()
+		self.metrics.bucketsGauge.Set(summary.0 as F64)
+		self.metrics.healthyDisksGauge.Set(self.store.HealthyDiskCount() as F64)
+	}
+
+	/// Closes audit WAL and cleans up resources.
+	pub fun Close(self) {
+		self.iam.Close()
+	}
+
+	fun AuthenticateS3Request(
+		self,
+		req: http.Request,
+		rawPath: String,
+		queryPairs: List[struct(String, String)],
+		bucket: String,
+		action: String,
+		nowUnix: I64,
+	) -> String ! S3Error {
+		let hasPresign = HasQueryParam(queryPairs, "X-Amz-Signature") || HasQueryParam(queryPairs, "X-Amz-Algorithm")
+		let hasAuthHeader = LookupHeaderCI(req.headers, "authorization").IsSome()
+
+		// Allow anonymous read ONLY on explicitly configured public-read buckets.
+		if !hasPresign && !hasAuthHeader {
+			if action == "read" && bucket.Len() > 0 && self.iam.GetBucketVisibility(bucket) == .PublicRead {
+				return .Ok("anonymous")
+			}
+			return .Err(S3Error.AccessDenied("authentication required (AWS SigV4)"))
+		}
+
+		let authRes = if hasPresign {
+			try VerifyPresignedUrl(
+				req.method,
+				rawPath,
+				queryPairs,
+				req.headers,
+				self.region,
+				nowUnix,
+				ak => self.iam.LookupActiveSecret(ak),
+			)
+		} else {
+			try VerifySigV4Header(
+				req.method,
+				rawPath,
+				queryPairs,
+				req.headers,
+				req.body.Bytes(),
+				self.region,
+				nowUnix,
+				ak => self.iam.LookupActiveSecret(ak),
+			)
+		}
+
+		if !self.iam.AuthorizeBucket(authRes.accessKey, bucket, action) {
+			return .Err(S3Error.AccessDenied("access key lacks '" + action + "' permission for bucket " + bucket))
+		}
+		.Ok(authRes.accessKey)
+	}
+
+	/// Primary HTTP request dispatcher handling ops endpoints, `/_console/*`, and S3 API routes.
+	pub fun HandleRequest(self, req: http.Request) -> http.Response {
+		self.metrics.requestsTotal.Inc()
+		let reqId = uuid.NewV7().ToString()
+		let pq = SplitPathAndQuery(req.path)
+		let rawPath = pq.0
+		let rawQuery = pq.1
+
+		// 1. Operational endpoints (/healthz, /readyz, /metrics).
+		if rawPath == "/healthz" {
+			let resp = http.Response.Ok("ok\n")
+			return resp
+		}
+		if rawPath == "/readyz" {
+			let healthy = self.store.HealthyDiskCount()
+			if healthy >= RS_DATA_SHARDS {
+				return http.Response.Ok("ready (disks=" + healthy.ToString() + "/6)\n")
+			}
+			return http.Response.New(503, "Service Unavailable", "degraded (disks=" + healthy.ToString() + "/6)\n")
+		}
+		if rawPath == "/metrics" {
+			self.RefreshGauges()
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+			return http.Response{
+				status: 200
+				statusText: "OK"
+				headers: hdrs
+				body: self.metrics.registry.Render()
+			}
+		}
+
+		// 2. Web Admin Console (/_console/*).
+		if rawPath == "/_console" || rawPath.StartsWith("/_console/") {
+			return HandleConsoleRequest(self, req, rawPath, rawQuery)
+		}
+
+		// 3. S3 API routes.
+		match self.DispatchS3(req, rawPath, rawQuery, reqId) {
+			.Ok(resp) => resp
+			.Err(err) => ErrorXmlResponse(err, reqId)
+		}
+	}
+
+	fun DispatchS3(
+		self,
+		req: http.Request,
+		rawPath: String,
+		rawQuery: String,
+		reqId: String,
+	) -> http.Response ! S3Error {
+		let queryPairs = ParseQueryPairs(rawQuery)
+		let bk = try SplitBucketAndKey(rawPath)
+		let bucket = bk.0
+		let key = bk.1
+		let method = req.method.ToAsciiUpper()
+		let nowUnix = time.SystemTime.Now().UnixSeconds()
+
+		// Service-level: GET / -> ListBuckets
+		if bucket.Len() == 0 {
+			if method != "GET" {
+				return .Err(S3Error.New(405, "MethodNotAllowed", "only GET is allowed on /"))
+			}
+			_ = try self.AuthenticateS3Request(req, rawPath, queryPairs, "", "read", nowUnix)
+			let buckets = self.store.ListBuckets()
+			return .Ok(XmlResponse(200, RenderListBucketsXml(buckets), reqId))
+		}
+
+		// Bucket-level operations (key == "")
+		if key.Len() == 0 {
+			if method == "PUT" {
+				let actor = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "admin", nowUnix)
+				try self.store.CreateBucket(bucket)
+				self.RefreshGauges()
+				self.iam.RecordAudit(actor, "CreateBucket", "/" + bucket, "ok", "")
+				return .Ok(EmptyResponse(200, reqId))
+			}
+			if method == "HEAD" {
+				_ = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "read", nowUnix)
+				_ = try self.store.HeadBucket(bucket)
+				return .Ok(EmptyResponse(200, reqId))
+			}
+			if method == "DELETE" {
+				let actor = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "admin", nowUnix)
+				try self.store.DeleteBucket(bucket)
+				self.RefreshGauges()
+				self.iam.RecordAudit(actor, "DeleteBucket", "/" + bucket, "ok", "")
+				return .Ok(EmptyResponse(204, reqId))
+			}
+			if method == "GET" {
+				_ = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "read", nowUnix)
+				let prefix = GetQueryParam(queryPairs, "prefix") ?? ""
+				let delimiter = GetQueryParam(queryPairs, "delimiter") ?? ""
+				let token = GetQueryParam(queryPairs, "continuation-token") ?? ""
+				let maxKeysStr = GetQueryParam(queryPairs, "max-keys") ?? ""
+				let maxKeys = if maxKeysStr.Len() > 0 {
+					ParseFixedDigits(maxKeysStr, 0, maxKeysStr.Len()) ?? MAX_LIST_KEYS
+				} else {
+					MAX_LIST_KEYS
+				}
+				let listRes = try self.store.ListObjectsV2(bucket, prefix, delimiter, token, maxKeys)
+				return .Ok(XmlResponse(200, RenderListObjectsV2Xml(listRes), reqId))
+			}
+			return .Err(S3Error.New(405, "MethodNotAllowed", "unsupported bucket method: " + method))
+		}
+
+		// Multipart Upload operations
+		if method == "POST" && HasQueryParam(queryPairs, "uploads") {
+			let actor = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "write", nowUnix)
+			let opts = try ParsePutOptionsFromHeaders(req.headers)
+			let uploadId = try self.multipart.Initiate(self.store, bucket, key, opts)
+			self.iam.RecordAudit(actor, "InitiateMultipartUpload", "/" + bucket + "/" + key, "ok", uploadId)
+			return .Ok(XmlResponse(200, RenderInitiateMultipartXml(bucket, key, uploadId), reqId))
+		}
+		if let .Some(uploadId) = GetQueryParam(queryPairs, "uploadId") {
+			if method == "PUT" {
+				_ = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "write", nowUnix)
+				let pnStr = GetQueryParam(queryPairs, "partNumber") ?? ""
+				let partNum = ParseFixedDigits(pnStr, 0, pnStr.Len()) ?? -1
+				let bodyBytes = List[U8].WithCapacity(req.body.Len())
+				bodyBytes.AppendSlice(req.body.Bytes())
+				let etag = try self.multipart.UploadPart(bucket, key, uploadId, partNum, bodyBytes)
+				_ = self.metrics.bytesWrittenTotal.Add(bodyBytes.Len() as F64)
+				let resp = EmptyResponse(200, reqId)
+				resp.headers.Set("ETag", etag)
+				return .Ok(resp)
+			}
+			if method == "POST" {
+				let actor = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "write", nowUnix)
+				let parts = try ParseCompleteMultipartXml(req.body)
+				let meta = try self.multipart.Complete(self.store, bucket, key, uploadId, parts)
+				self.iam.RecordAudit(actor, "CompleteMultipartUpload", "/" + bucket + "/" + key, "ok", meta.etag)
+				return .Ok(XmlResponse(200, RenderCompleteMultipartXml(bucket, key, meta.etag), reqId))
+			}
+			if method == "DELETE" {
+				let actor = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "write", nowUnix)
+				try self.multipart.Abort(bucket, key, uploadId)
+				self.iam.RecordAudit(actor, "AbortMultipartUpload", "/" + bucket + "/" + key, "ok", uploadId)
+				return .Ok(EmptyResponse(204, reqId))
+			}
+		}
+
+		// Standard Object operations
+		if method == "PUT" {
+			let actor = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "write", nowUnix)
+			let opts = try ParsePutOptionsFromHeaders(req.headers)
+			let bodyBytes = List[U8].WithCapacity(req.body.Len())
+			bodyBytes.AppendSlice(req.body.Bytes())
+			let meta = try self.store.PutObject(bucket, key, bodyBytes, opts)
+			_ = self.metrics.bytesWrittenTotal.Add(bodyBytes.Len() as F64)
+			self.iam.RecordAudit(actor, "PutObject", "/" + bucket + "/" + key, "ok", "size=" + meta.size.ToString())
+			let resp = EmptyResponse(200, reqId)
+			resp.headers.Set("ETag", meta.etag)
+			return .Ok(resp)
+		}
+
+		if method == "HEAD" {
+			_ = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "read", nowUnix)
+			let meta = try self.store.HeadObject(bucket, key)
+			if let .Some(inm) = LookupHeaderCI(req.headers, "if-none-match") {
+				if IfNoneMatchMatches(inm, meta.etag) {
+					let r304 = EmptyResponse(304, reqId)
+					r304.headers.Set("ETag", meta.etag)
+					return .Ok(r304)
+				}
+			}
+			let resp = EmptyResponse(200, reqId)
+			resp.headers.Set("Content-Type", meta.contentType)
+			resp.headers.Set("Content-Length", meta.size.ToString())
+			resp.headers.Set("ETag", meta.etag)
+			resp.headers.Set("Accept-Ranges", "bytes")
+			resp.headers.Set("Last-Modified", meta.lastModifiedIso)
+			for mk, mv in meta.customMeta {
+				resp.headers.Set("x-amz-meta-" + mk, mv)
+			}
+			if meta.lockMode.Len() > 0 && meta.retainUntilUnix > 0 {
+				resp.headers.Set("x-amz-object-lock-mode", meta.lockMode)
+				resp.headers.Set("x-amz-object-lock-retain-until-date", FormatIso8601Utc(meta.retainUntilUnix))
+			}
+			return .Ok(resp)
+		}
+
+		if method == "GET" {
+			_ = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "read", nowUnix)
+			// Fast-path If-None-Match check before reading shards when metadata matches!
+			if let .Some(inm) = LookupHeaderCI(req.headers, "if-none-match") {
+				let headMeta = try self.store.HeadObject(bucket, key)
+				if IfNoneMatchMatches(inm, headMeta.etag) {
+					let r304 = EmptyResponse(304, reqId)
+					r304.headers.Set("ETag", headMeta.etag)
+					return .Ok(r304)
+				}
+			}
+			let readRes = try self.store.GetObject(bucket, key, self.autoHealOnRead)
+			let meta = readRes.meta
+			if readRes.healedShards > 0 {
+				_ = self.metrics.healsTotal.Add(readRes.healedShards as F64)
+			}
+
+			var status: I64 = 200
+			var payloadSlice = readRes.data.AsSlice()
+			var contentRange = ""
+			if let .Some(rangeHdr) = LookupHeaderCI(req.headers, "range") {
+				match ParseHttpByteRange(rangeHdr, meta.size) {
+					.Ok(br) => {
+						status = 206
+						payloadSlice = readRes.data.AsSlice()[br.start..br.end + 1]
+						contentRange = "bytes " + br.start.ToString() + "-" + br.end.ToString() + "/" + meta.size.ToString()
+					}
+					.Err(re) => {
+						let r416 = ErrorXmlResponse(re, reqId)
+						r416.headers.Set("Content-Range", "bytes */" + meta.size.ToString())
+						return .Ok(r416)
+					}
+				}
+			}
+
+			_ = self.metrics.bytesReadTotal.Add(payloadSlice.Len() as F64)
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("Content-Type", meta.contentType)
+			hdrs.Set("ETag", meta.etag)
+			hdrs.Set("Accept-Ranges", "bytes")
+			hdrs.Set("Last-Modified", meta.lastModifiedIso)
+			hdrs.Set("x-amz-request-id", reqId)
+			hdrs.Set("Server", "lin-s3/0.1.0")
+			if contentRange.Len() > 0 {
+				hdrs.Set("Content-Range", contentRange)
+			}
+			for mk, mv in meta.customMeta {
+				hdrs.Set("x-amz-meta-" + mk, mv)
+			}
+			if meta.lockMode.Len() > 0 && meta.retainUntilUnix > 0 {
+				hdrs.Set("x-amz-object-lock-mode", meta.lockMode)
+				hdrs.Set("x-amz-object-lock-retain-until-date", FormatIso8601Utc(meta.retainUntilUnix))
+			}
+			return .Ok(http.Response{
+				status: status
+				statusText: ReasonText(status)
+				headers: hdrs
+				body: String.FromBytes(payloadSlice)
+			})
+		}
+
+		if method == "DELETE" {
+			let actor = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "write", nowUnix)
+			try self.store.DeleteObject(bucket, key, nowUnix)
+			self.iam.RecordAudit(actor, "DeleteObject", "/" + bucket + "/" + key, "ok", "")
+			return .Ok(EmptyResponse(204, reqId))
+		}
+
+		.Err(S3Error.New(405, "MethodNotAllowed", "unsupported object method: " + method))
+	}
+}

@@ -1,0 +1,105 @@
+//! Structured AWS S3 error codes, HTTP status mapping, and strict XML error rendering.
+
+import xml
+
+/// Structured S3-compatible error returned across storage, auth, multipart, and HTTP layers.
+pub struct S3Error {
+	pub status: I64
+	pub code: String
+	pub message: String
+	pub resource: String = ""
+}
+
+def S3Error {
+	/// Constructs a new `S3Error`.
+	pub fun New(status: I64, code: String, message: String) -> S3Error {
+		S3Error{
+			status: status
+			code: code
+			message: message
+			resource: ""
+		}
+	}
+
+	/// Constructs a new `S3Error` associated with a specific `resource` path.
+	pub fun WithResource(status: I64, code: String, message: String, resource: String) -> S3Error {
+		S3Error{
+			status: status
+			code: code
+			message: message
+			resource: resource
+		}
+	}
+
+	pub fun BadRequest(code: String, message: String) -> S3Error {
+		S3Error.New(400, code, message)
+	}
+
+	pub fun AccessDenied(message: String) -> S3Error {
+		S3Error.New(403, "AccessDenied", message)
+	}
+
+	pub fun SignatureMismatch(message: String) -> S3Error {
+		S3Error.New(403, "SignatureDoesNotMatch", message)
+	}
+
+	pub fun RequestTimeTooSkewed(message: String) -> S3Error {
+		S3Error.New(403, "RequestTimeTooSkewed", message)
+	}
+
+	pub fun NoSuchBucket(bucket: String) -> S3Error {
+		S3Error.WithResource(404, "NoSuchBucket", "The specified bucket does not exist", "/" + bucket)
+	}
+
+	pub fun NoSuchKey(bucket: String, key: String) -> S3Error {
+		S3Error.WithResource(404, "NoSuchKey", "The specified key does not exist", "/" + bucket + "/" + key)
+	}
+
+	pub fun NoSuchUpload(uploadId: String) -> S3Error {
+		S3Error.WithResource(404, "NoSuchUpload", "The specified multipart upload does not exist", uploadId)
+	}
+
+	pub fun Conflict(code: String, message: String) -> S3Error {
+		S3Error.New(409, code, message)
+	}
+
+	pub fun InvalidRange(message: String) -> S3Error {
+		S3Error.New(416, "InvalidRange", message)
+	}
+
+	pub fun Internal(message: String) -> S3Error {
+		S3Error.New(500, "InternalError", message)
+	}
+
+	/// Serializes this error as a strictly escaped AWS S3 `<Error>` XML document using `xml.XmlWriter`.
+	pub fun ToXml(self, requestId: String) -> String {
+		var w = xml.XmlWriter.New()
+		_ = w.WriteXmlDecl()
+		_ = w.StartElementNoAttrs("Error")
+		_ = w.StartElementNoAttrs("Code")
+		_ = w.WriteText(self.code)
+		_ = w.EndElement()
+		_ = w.StartElementNoAttrs("Message")
+		_ = w.WriteText(self.message)
+		_ = w.EndElement()
+		if self.resource.Len() > 0 {
+			_ = w.StartElementNoAttrs("Resource")
+			_ = w.WriteText(self.resource)
+			_ = w.EndElement()
+		}
+		_ = w.StartElementNoAttrs("RequestId")
+		_ = w.WriteText(requestId)
+		_ = w.EndElement()
+		_ = w.EndElement()
+		match w.Finish() {
+			.Ok(s) => s
+			.Err(_) => #"<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>xml serialization error</Message></Error>"#
+		}
+	}
+}
+
+def S3Error: ToString {
+	pub fun ToString(self) -> String {
+		"s3 [" + self.status.ToString() + " " + self.code + "]: " + self.message
+	}
+}

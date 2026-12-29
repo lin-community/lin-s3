@@ -1,0 +1,140 @@
+//! `lin-s3` CLI binary: pure-Lin S3-compatible object storage daemon (`k=4, m=2` RS + Web Console).
+
+import lin_s3
+import std.http
+import std.net
+import std.os
+import std.strings
+import std.time
+
+fun ParseListenAddr(raw: String) -> net.SocketAddr ! String {
+	var colonIdx: I64 = -1
+	var i: I64 = 0
+	for i < raw.Len() {
+		if raw.ByteAt(i) == b':' {
+			colonIdx = i
+		}
+		i += 1
+	}
+	if colonIdx < 0 {
+		return .Err("listen address must be host:port")
+	}
+	let host = raw.Slice(0, colonIdx)
+	let portStr = raw.Slice(colonIdx + 1, raw.Len())
+	var port: I64 = 0
+	var p: I64 = 0
+	for p < portStr.Len() {
+		let b = portStr.ByteAt(p)
+		if b < b'0' || b > b'9' {
+			return .Err("invalid port in listen address")
+		}
+		port = port * 10 + (b - b'0') as I64
+		p += 1
+	}
+	if port < 0 || port > 65535 {
+		return .Err("port out of range")
+	}
+	let ip = if host == "" || host == "0.0.0.0" {
+		net.IpAddr.V4([0u8, 0u8, 0u8, 0u8])
+	} else if host == "127.0.0.1" || host == "localhost" {
+		net.IpAddr.LocalhostV4()
+	} else {
+		match net.Resolve(host) {
+			.Ok(ips) => if ips.Len() > 0 {
+				ips[0]
+			} else {
+				return .Err("could not resolve listen host")
+			}
+			.Err(e) => return .Err("resolve failed: " + e.ToString())
+		}
+	}
+	.Ok(net.SocketAddr.New(ip, port as U16))
+}
+
+pub fun Main() -> I64 {
+	var listen = os.LookupEnv("LIN_S3_LISTEN") ?? "127.0.0.1:9000"
+	var dataDir = os.LookupEnv("LIN_S3_DATA_DIR") ?? "./data"
+	var mode = os.LookupEnv("LIN_S3_MODE") ?? "dev"
+	var region = os.LookupEnv("LIN_S3_REGION") ?? "us-east-1"
+	let rootUser = os.LookupEnv("LIN_S3_ROOT_USER") ?? ""
+	let rootPass = os.LookupEnv("LIN_S3_ROOT_PASSWORD") ?? ""
+	let totpSecret = os.LookupEnv("LIN_S3_TOTP_SECRET") ?? ""
+
+	let args = os.Args()
+	var i: I64 = 1
+	for i < args.Len() {
+		let a = args[i]
+		if a == "--listen" && i + 1 < args.Len() {
+			listen = args[i + 1]
+			i += 2
+		} else if a == "--data-dir" && i + 1 < args.Len() {
+			dataDir = args[i + 1]
+			i += 2
+		} else if a == "--mode" && i + 1 < args.Len() {
+			mode = args[i + 1]
+			i += 2
+		} else if a == "--region" && i + 1 < args.Len() {
+			region = args[i + 1]
+			i += 2
+		} else if a == "--help" || a == "-h" {
+			Println("Usage: lin-s3 [--listen 127.0.0.1:9000] [--data-dir ./data] [--mode dev|prod] [--region us-east-1]")
+			return 0
+		} else {
+			i += 1
+		}
+	}
+
+	let cfg = lin_s3.S3ServerConfig{
+		dataDir: dataDir
+		region: region
+		iam: lin_s3.IamBootstrapConfig{
+			mode: mode
+			rootAccessKey: rootUser
+			rootPassword: rootPass
+			totpSecretBase32: totpSecret
+		}
+	}
+	let srv = match lin_s3.S3Server.New(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("lin-s3 startup failed: " + e.ToString())
+			return 1
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	let addr = match ParseListenAddr(listen) {
+		.Ok(a) => a
+		.Err(e) => {
+			Println("lin-s3 invalid --listen: " + e)
+			return 1
+		}
+	}
+	let httpOpts = http.ServerConfig{
+		readTimeout: time.Duration.FromSeconds(30)
+		writeTimeout: time.Duration.FromSeconds(30)
+		maxBodyBytes: lin_s3.MAX_OBJECT_BYTES
+		maxKeepAliveRequests: 10000
+	}
+	let httpSrv = match http.Server.Bind(addr, httpOpts) {
+		.Ok(s) => s
+		.Err(e) => {
+			Println("lin-s3 bind failed: " + e.ToString())
+			return 1
+		}
+	}
+	let creds = srv.iam.RootCredentials()
+	Println("lin-s3 v0.1.0 listening on http://" + listen + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2)")
+	if mode.ToAsciiLower() != "prod" {
+		Println("lin-s3 root access key: " + creds.0)
+	}
+	match httpSrv.Serve(req => srv.HandleRequest(req)) {
+		.Ok(_) => 0
+		.Err(e) => {
+			Println("lin-s3 server error: " + e.ToString())
+			1
+		}
+	}
+}

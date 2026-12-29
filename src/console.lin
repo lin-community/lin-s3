@@ -1,0 +1,739 @@
+//! `/_console/*` Web Admin Console built with `loom_ui` (zero-trust SSR escaping,
+//! Lin Cyan dual themes, per-response CSPRNG CSP nonce, `HttpOnly; SameSite=Strict` cookies,
+//! Argon2id + optional TOTP login, and constant-time CSRF protection on all mutations).
+
+import loom_ui
+import std.http
+import std.strings
+import std.time
+
+fun ExtractCookie(headers: Map[String, String], name: String) -> String {
+	let raw = match LookupHeaderCI(headers, "cookie") {
+		.Some(v) => v
+		.None => return ""
+	}
+	let parts = SplitByChar(raw, b';')
+	let prefix = name + "="
+	for p in parts {
+		let tp = p.Trim()
+		if tp.StartsWith(prefix) {
+			return tp.Slice(prefix.Len(), tp.Len())
+		}
+	}
+	""
+}
+
+fun ParseFormUrlEncoded(body: String) -> Map[String, String] {
+	let out: Map[String, String] = [:]
+	let pairs = ParseQueryPairs(body)
+	for p in pairs {
+		out.Set(PercentDecode(p.0, true), PercentDecode(p.1, true))
+	}
+	out
+}
+
+fun ConsoleHtmlResponse(status: I64, title: String, bodyNode: loom_ui.VNode) -> http.Response {
+	let nonce = RandomHex(16) ?? "fallbacknonce000000000000000000"
+	let themeCss = loom_ui.GenerateDualThemeCss() + "\n" + loom_ui.GenerateBaseStylesCss() +
+		"\nbody{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;}" +
+		".console-wrap{max-width:1100px;margin:0 auto;}.console-nav{display:flex;gap:12px;margin-bottom:20px;align-items:center;}" +
+		".console-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:20px;}" +
+		".console-card{padding:16px;border:1px solid #cbd5e1;border-radius:10px;margin-bottom:16px;}"
+
+	let doc = loom_ui.El("html", [loom_ui.NewAttr("lang", "en")], [
+		loom_ui.El("head", [], [
+			loom_ui.VoidEl("meta", [loom_ui.NewAttr("charset", "utf-8")]),
+			loom_ui.El("title", [], [loom_ui.Txt(title + " — lin-s3 Console")]),
+			loom_ui.El("style", [loom_ui.NewAttr("nonce", nonce)], [loom_ui.Txt(themeCss)]),
+		]),
+		loom_ui.El("body", [], [loom_ui.Div("console-wrap", [bodyNode])]),
+	])
+	let html = "<!DOCTYPE html>" + loom_ui.Render(doc)
+
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Content-Type", "text/html; charset=utf-8")
+	hdrs.Set(
+		"Content-Security-Policy",
+		"default-src 'self'; style-src 'self' 'nonce-" + nonce + "'; script-src 'nonce-" +
+			nonce + "'; frame-ancestors 'none'; base-uri 'self'",
+	)
+	hdrs.Set("X-Content-Type-Options", "nosniff")
+	hdrs.Set("X-Frame-Options", "DENY")
+	hdrs.Set("Referrer-Policy", "no-referrer")
+	hdrs.Set("Cache-Control", "no-store")
+	http.Response{
+		status: status
+		statusText: ReasonText(status)
+		headers: hdrs
+		body: html
+	}
+}
+
+fun ConsoleRedirect(location: String) -> http.Response {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Location", location)
+	hdrs.Set("Cache-Control", "no-store")
+	http.Response{
+		status: 302
+		statusText: "Found"
+		headers: hdrs
+		body: ""
+	}
+}
+
+fun RenderNav(sess: ConsoleSession) -> loom_ui.VNode {
+	let logoutForm = loom_ui.El(
+		"form",
+		[loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/logout")],
+		[
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "hidden"),
+				loom_ui.NewAttr("name", "csrf"),
+				loom_ui.NewAttr("value", sess.csrfToken),
+			]),
+			loom_ui.Button(loom_ui.DefaultButton("Logout (" + sess.username + ")")),
+		],
+	)
+	loom_ui.Div("console-nav", [
+		loom_ui.Link("/_console", "lui-link", "Overview"),
+		loom_ui.Link("/_console/buckets", "lui-link", "Buckets & Objects"),
+		loom_ui.Link("/_console/iam", "lui-link", "IAM Keys"),
+		loom_ui.Link("/_console/heal", "lui-link", "Self-Heal & Audit"),
+		logoutForm,
+	])
+}
+
+fun RenderLoginPage(totpEnabled: Bool, errorMsg: String) -> http.Response {
+	let children: List[loom_ui.VNode] = [
+		loom_ui.El("h1", [], [loom_ui.Txt("lin-s3 Admin Console")]),
+	]
+	if errorMsg.Len() > 0 {
+		children.Push(loom_ui.Badge(errorMsg, .Danger))
+	}
+	let fields: List[loom_ui.VNode] = [
+		loom_ui.Div("", [
+			loom_ui.El("label", [], [loom_ui.Txt("Root User")]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "username"),
+				loom_ui.BoolAttr("required"),
+			]),
+		]),
+		loom_ui.Div("", [
+			loom_ui.El("label", [], [loom_ui.Txt("Password")]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "password"),
+				loom_ui.NewAttr("name", "password"),
+				loom_ui.BoolAttr("required"),
+			]),
+		]),
+	]
+	if totpEnabled {
+		fields.Push(loom_ui.Div("", [
+			loom_ui.El("label", [], [loom_ui.Txt("TOTP 2FA Code")]),
+			loom_ui.VoidEl("input", [loom_ui.NewAttr("type", "text"), loom_ui.NewAttr("name", "totp")]),
+		]))
+	}
+	fields.Push(loom_ui.Button(loom_ui.DefaultButton("Sign In")))
+	children.Push(loom_ui.El("form", [loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/login")], fields))
+	ConsoleHtmlResponse(if errorMsg.Len() > 0 { 401 } else { 200 }, "Login", loom_ui.Div("console-card", children))
+}
+
+fun RenderOverviewPage(srv: S3Server, sess: ConsoleSession) -> http.Response {
+	let summary = srv.store.StorageSummary()
+	let disks = srv.store.DiskHealth()
+	var healthy: I64 = 0
+	let diskRows: List[loom_ui.TableRow] = []
+	for d in disks {
+		if d.online {
+			healthy += 1
+		}
+		diskRows.Push(loom_ui.TableRow{
+			id: d.diskId
+			cells: [d.diskId, d.path, if d.online { "ONLINE" } else { "OFFLINE" }]
+		})
+	}
+	let cards = loom_ui.Div("console-grid", [
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Buckets"
+			value: summary.0.ToString()
+			unit: ""
+			delta: ""
+			trend: .Flat
+			statusLabel: "Active"
+			statusTone: .Info
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Objects"
+			value: summary.1.ToString()
+			unit: ""
+			delta: ""
+			trend: .Flat
+			statusLabel: "RS 4+2"
+			statusTone: .Success
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Logical Bytes"
+			value: summary.2.ToString()
+			unit: "B"
+			delta: ""
+			trend: .Flat
+			statusLabel: "SHA-256"
+			statusTone: .Info
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Erasure Disks"
+			value: healthy.ToString() + "/6"
+			unit: ""
+			delta: ""
+			trend: .Flat
+			statusLabel: if healthy == 6 {
+				"Healthy"
+			} else if healthy >= 4 {
+				"Degraded"
+			} else {
+				"Critical"
+			}
+			statusTone: if healthy == 6 {
+				.Success
+			} else if healthy >= 4 {
+				.Warning
+			} else {
+				.Danger
+			}
+		}),
+	])
+	let diskTable = loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "disk-health"
+		caption: "Reed-Solomon k=4, m=2 Erasure Disks (d0..d5)"
+		columns: [
+			loom_ui.TableColumn{
+				key: "disk"
+				label: "Disk"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "path"
+				label: "Path"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "status"
+				label: "Status"
+				align: .Left
+				sortable: false
+			},
+		]
+		rows: diskRows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 10
+		emptyText: "No disks configured"
+	})
+	ConsoleHtmlResponse(200, "Overview", loom_ui.Div("", [
+		RenderNav(sess),
+		loom_ui.El("h1", [], [loom_ui.Txt("lin-s3 Storage Overview")]),
+		cards,
+		diskTable,
+	]))
+}
+
+fun RenderBucketsPage(
+	srv: S3Server,
+	sess: ConsoleSession,
+	selectedBucket: String,
+	host: String,
+	notice: String,
+) -> http.Response {
+	let children: List[loom_ui.VNode] = [
+		RenderNav(sess),
+		loom_ui.El("h1", [], [loom_ui.Txt("Buckets & Objects")]),
+	]
+	if notice.Len() > 0 {
+		children.Push(loom_ui.Badge(notice, .Info))
+	}
+	// Create Bucket Form (CSRF protected)
+	children.Push(loom_ui.Div("console-card", [
+		loom_ui.El("h2", [], [loom_ui.Txt("Create Bucket")]),
+		loom_ui.El("form", [loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/buckets/create")], [
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "hidden"),
+				loom_ui.NewAttr("name", "csrf"),
+				loom_ui.NewAttr("value", sess.csrfToken),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "bucket"),
+				loom_ui.NewAttr("placeholder", "bucket-name"),
+				loom_ui.BoolAttr("required"),
+			]),
+			loom_ui.Button(loom_ui.DefaultButton("Create Bucket")),
+		]),
+	]))
+
+	let buckets = srv.store.ListBuckets()
+	let bRows: List[loom_ui.TableRow] = []
+	for b in buckets {
+		let vis = srv.iam.GetBucketVisibility(b.name).Name()
+		bRows.Push(loom_ui.TableRow{ id: b.name; cells: [b.name, vis, b.createdAtIso] })
+	}
+	children.Push(loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "buckets-table"
+		caption: "Buckets"
+		columns: [
+			loom_ui.TableColumn{
+				key: "name"
+				label: "Bucket"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "vis"
+				label: "Visibility"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "created"
+				label: "Created"
+				align: .Left
+				sortable: false
+			},
+		]
+		rows: bRows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 50
+		emptyText: "No buckets yet"
+	}))
+
+	let activeBucket = if selectedBucket.Len() > 0 {
+		selectedBucket
+	} else if buckets.Len() > 0 {
+		buckets[0].name
+	} else {
+		""
+	}
+
+	if activeBucket.Len() > 0 {
+		let now = time.SystemTime.Now().UnixSeconds()
+		let rootCreds = srv.iam.RootCredentials()
+		let objRows: List[loom_ui.TableRow] = []
+		if let .Ok(lr) = srv.store.ListObjectsV2(activeBucket, "", "", "", 100) {
+			for o in lr.contents {
+				let wormStatus = if o.retainUntilUnix > now {
+					o.lockMode + " until " + FormatIso8601Utc(o.retainUntilUnix)
+				} else {
+					"none"
+				}
+				let dlPath = PresignPathV4(
+					"GET",
+					"/" + activeBucket + "/" + o.key,
+					host,
+					rootCreds.0,
+					rootCreds.1,
+					srv.region,
+					now,
+					300,
+				)
+				objRows.Push(loom_ui.TableRow{
+					id: o.key
+					cells: [o.key, o.size.ToString() + " B", o.contentType, wormStatus, dlPath]
+				})
+			}
+		}
+		children.Push(loom_ui.DataTable(loom_ui.DataTableProps{
+			id: "objects-table"
+			caption: "Objects in " + activeBucket
+			columns: [
+				loom_ui.TableColumn{
+					key: "key"
+					label: "Key"
+					align: .Left
+					sortable: false
+				},
+				loom_ui.TableColumn{
+					key: "size"
+					label: "Size"
+					align: .Right
+					sortable: false
+				},
+				loom_ui.TableColumn{
+					key: "ct"
+					label: "Content-Type"
+					align: .Left
+					sortable: false
+				},
+				loom_ui.TableColumn{
+					key: "worm"
+					label: "WORM Lock"
+					align: .Left
+					sortable: false
+				},
+				loom_ui.TableColumn{
+					key: "dl"
+					label: "Presigned Download (5m)"
+					align: .Left
+					sortable: false
+				},
+			]
+			rows: objRows
+			sortCol: 0
+			sortDir: .Asc
+			page: 1
+			pageSize: 50
+			emptyText: "Bucket is empty"
+		}))
+	}
+
+	ConsoleHtmlResponse(200, "Buckets", loom_ui.Div("", children))
+}
+
+fun RenderIamPage(srv: S3Server, sess: ConsoleSession, notice: String) -> http.Response {
+	let children: List[loom_ui.VNode] = [
+		RenderNav(sess),
+		loom_ui.El("h1", [], [loom_ui.Txt("IAM Access Keys")]),
+	]
+	if notice.Len() > 0 {
+		children.Push(loom_ui.Badge(notice, .Info))
+	}
+	children.Push(loom_ui.Div("console-card", [
+		loom_ui.El("h2", [], [loom_ui.Txt("Create Scoped Access Key")]),
+		loom_ui.El("form", [loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/iam/create")], [
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "hidden"),
+				loom_ui.NewAttr("name", "csrf"),
+				loom_ui.NewAttr("value", sess.csrfToken),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "description"),
+				loom_ui.NewAttr("placeholder", "description"),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "role"),
+				loom_ui.NewAttr("value", "write"),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "buckets"),
+				loom_ui.NewAttr("value", "*"),
+			]),
+			loom_ui.Button(loom_ui.DefaultButton("Create Key")),
+		]),
+	]))
+
+	let keys = srv.iam.ListAccessKeys()
+	let rows: List[loom_ui.TableRow] = []
+	for k in keys {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < k.allowedBuckets.Len() {
+			if i > 0 {
+				sb.Append(",")
+			}
+			sb.Append(k.allowedBuckets[i])
+			i += 1
+		}
+		rows.Push(loom_ui.TableRow{
+			id: k.accessKey
+			cells: [
+				k.accessKey,
+				k.role.Name(),
+				sb.Build(),
+				if k.enabled { "enabled" } else { "disabled" },
+				k.description,
+			]
+		})
+	}
+	children.Push(loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "iam-table"
+		caption: "Access Keys"
+		columns: [
+			loom_ui.TableColumn{
+				key: "ak"
+				label: "AccessKey"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "role"
+				label: "Role"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "scope"
+				label: "Buckets"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "state"
+				label: "Status"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "desc"
+				label: "Description"
+				align: .Left
+				sortable: false
+			},
+		]
+		rows: rows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 50
+		emptyText: "No keys"
+	}))
+	ConsoleHtmlResponse(200, "IAM", loom_ui.Div("", children))
+}
+
+fun RenderHealAuditPage(srv: S3Server, sess: ConsoleSession, notice: String) -> http.Response {
+	let children: List[loom_ui.VNode] = [
+		RenderNav(sess),
+		loom_ui.El("h1", [], [loom_ui.Txt("Self-Heal & Audit Log")]),
+	]
+	if notice.Len() > 0 {
+		children.Push(loom_ui.Badge(notice, .Success))
+	}
+	children.Push(loom_ui.Div("console-card", [
+		loom_ui.El("h2", [], [loom_ui.Txt("Trigger Bucket / Object Reed-Solomon Self-Heal")]),
+		loom_ui.El("form", [loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/heal/run")], [
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "hidden"),
+				loom_ui.NewAttr("name", "csrf"),
+				loom_ui.NewAttr("value", sess.csrfToken),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "bucket"),
+				loom_ui.NewAttr("placeholder", "bucket"),
+				loom_ui.BoolAttr("required"),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "key"),
+				loom_ui.NewAttr("placeholder", "optional object key"),
+			]),
+			loom_ui.Button(loom_ui.DefaultButton("Run Self-Heal")),
+		]),
+	]))
+
+	let auditEvents = srv.iam.RecentAuditEvents(50)
+	let rows: List[loom_ui.TableRow] = []
+	var idx: I64 = 0
+	for ev in auditEvents {
+		rows.Push(loom_ui.TableRow{
+			id: idx.ToString()
+			cells: [ev.timestampIso, ev.actor, ev.action, ev.resource, ev.outcome, ev.detail]
+		})
+		idx += 1
+	}
+	children.Push(loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "audit-table"
+		caption: "Recent Audit Events (WAL-Backed)"
+		columns: [
+			loom_ui.TableColumn{
+				key: "ts"
+				label: "Time"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "actor"
+				label: "Actor"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "action"
+				label: "Action"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "res"
+				label: "Resource"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "out"
+				label: "Outcome"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "det"
+				label: "Detail"
+				align: .Left
+				sortable: false
+			},
+		]
+		rows: rows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 50
+		emptyText: "No audit events yet"
+	}))
+	ConsoleHtmlResponse(200, "Heal & Audit", loom_ui.Div("", children))
+}
+
+/// Dispatches all `/_console/*` Web Console requests with strict session + CSRF enforcement.
+pub fun HandleConsoleRequest(srv: S3Server, req: http.Request, rawPath: String, rawQuery: String) -> http.Response {
+	let method = req.method.ToAsciiUpper()
+	let now = time.SystemTime.Now().UnixSeconds()
+	let host = LookupHeaderCI(req.headers, "host") ?? "127.0.0.1:9000"
+
+	// Public login routes
+	if rawPath == "/_console/login" {
+		if method == "GET" {
+			return RenderLoginPage(srv.iam.IsTotpEnabled(), "")
+		}
+		if method == "POST" {
+			let form = ParseFormUrlEncoded(req.body)
+			let user = form.Get("username") ?? ""
+			let pass = form.Get("password") ?? ""
+			let totp = form.Get("totp") ?? ""
+			match srv.iam.AuthenticateConsole(user, pass, totp, now) {
+				.Ok(sess) => {
+					let resp = ConsoleRedirect("/_console")
+					resp.headers.Set(
+						"Set-Cookie",
+						"lin_s3_session=" + sess.sessionId + "; HttpOnly; SameSite=Strict; Path=/_console",
+					)
+					return resp
+				}
+				.Err(e) => return RenderLoginPage(srv.iam.IsTotpEnabled(), e.message)
+			}
+		}
+		return ConsoleHtmlResponse(405, "Method Not Allowed", loom_ui.Txt("Method Not Allowed"))
+	}
+
+	// All other /_console/* routes require a valid session cookie (fail-closed!).
+	let sid = ExtractCookie(req.headers, "lin_s3_session")
+	let sess = match srv.iam.ValidateSession(sid, now) {
+		.Some(s) => s
+		.None => {
+			if method == "POST" {
+				return ConsoleHtmlResponse(401, "Unauthorized", loom_ui.Badge("Authentication required", .Danger))
+			}
+			return ConsoleRedirect("/_console/login")
+		}
+	}
+
+	// All mutating POST routes strictly require valid constant-time CSRF token.
+	if method == "POST" {
+		let form = ParseFormUrlEncoded(req.body)
+		let csrf = form.Get("csrf") ?? LookupHeaderCI(req.headers, "x-csrf-token") ?? ""
+		if !srv.iam.VerifyCsrf(sess, csrf) {
+			srv.iam.RecordAudit(sess.username, "ConsoleCsrfRejected", rawPath, "denied", "invalid csrf token")
+			return ConsoleHtmlResponse(403, "Forbidden", loom_ui.Badge("CSRF validation failed", .Danger))
+		}
+
+		if rawPath == "/_console/logout" {
+			srv.iam.LogoutSession(sess.sessionId)
+			let resp = ConsoleRedirect("/_console/login")
+			resp.headers.Set("Set-Cookie", "lin_s3_session=; HttpOnly; SameSite=Strict; Path=/_console; Max-Age=0")
+			return resp
+		}
+		if rawPath == "/_console/buckets/create" {
+			let bucket = (form.Get("bucket") ?? "").Trim()
+			match srv.store.CreateBucket(bucket) {
+				.Ok(_) => {
+					srv.RefreshGauges()
+					return RenderBucketsPage(srv, sess, bucket, host, "Bucket created: " + bucket)
+				}
+				.Err(e) => return RenderBucketsPage(srv, sess, "", host, "Error: " + e.message)
+			}
+		}
+		if rawPath == "/_console/iam/create" {
+			let desc = form.Get("description") ?? ""
+			let role = IamRole.Parse(form.Get("role") ?? "read") ?? .Read
+			let bucketsRaw = (form.Get("buckets") ?? "*").Trim()
+			let buckets = SplitByChar(bucketsRaw, b',')
+			match srv.iam.CreateAccessKey(desc, role, buckets) {
+				.Ok(rec) => return RenderIamPage(srv, sess, "Created key " + rec.accessKey + " (secret shown once)")
+				.Err(e) => return RenderIamPage(srv, sess, "Error: " + e.message)
+			}
+		}
+		if rawPath == "/_console/iam/revoke" {
+			let ak = (form.Get("accessKey") ?? "").Trim()
+			match srv.iam.RevokeAccessKey(ak) {
+				.Ok(_) => return RenderIamPage(srv, sess, "Revoked key " + ak)
+				.Err(e) => return RenderIamPage(srv, sess, "Error: " + e.message)
+			}
+		}
+		if rawPath == "/_console/heal/run" {
+			let bucket = (form.Get("bucket") ?? "").Trim()
+			let key = (form.Get("key") ?? "").Trim()
+			if key.Len() > 0 {
+				match srv.store.HealObject(bucket, key) {
+					.Ok(rep) => {
+						_ = srv.metrics.healsTotal.Add(rep.healedShards as F64)
+						srv.iam.RecordAudit(
+							sess.username,
+							"HealObject",
+							"/" + bucket + "/" + key,
+							"ok",
+							"healedShards=" + rep.healedShards.ToString(),
+						)
+						return RenderHealAuditPage(
+							srv,
+							sess,
+							"Healed object " + bucket + "/" + key + " (shards=" + rep.healedShards.ToString() + ")",
+						)
+					}
+					.Err(e) => return RenderHealAuditPage(srv, sess, "Heal failed: " + e.message)
+				}
+			}
+			match srv.store.HealBucket(bucket) {
+				.Ok(rep) => {
+					_ = srv.metrics.healsTotal.Add(rep.healedShards as F64)
+					srv.iam.RecordAudit(
+						sess.username,
+						"HealBucket",
+						"/" + bucket,
+						"ok",
+						"healedShards=" + rep.healedShards.ToString(),
+					)
+					return RenderHealAuditPage(
+						srv,
+						sess,
+						"Healed bucket " + bucket + " (scanned=" +
+							rep.scannedObjects.ToString() + ", healedShards=" +
+							rep.healedShards.ToString() + ")",
+					)
+				}
+				.Err(e) => return RenderHealAuditPage(srv, sess, "Heal failed: " + e.message)
+			}
+		}
+		return ConsoleHtmlResponse(404, "Not Found", loom_ui.Txt("Unknown console action"))
+	}
+
+	// Authenticated GET pages
+	if rawPath == "/_console" || rawPath == "/_console/" {
+		return RenderOverviewPage(srv, sess)
+	}
+	if rawPath == "/_console/buckets" {
+		let q = ParseQueryPairs(rawQuery)
+		let b = GetQueryParam(q, "bucket") ?? ""
+		return RenderBucketsPage(srv, sess, b, host, "")
+	}
+	if rawPath == "/_console/iam" {
+		return RenderIamPage(srv, sess, "")
+	}
+	if rawPath == "/_console/heal" {
+		return RenderHealAuditPage(srv, sess, "")
+	}
+	ConsoleHtmlResponse(404, "Not Found", loom_ui.Txt("Console page not found"))
+}

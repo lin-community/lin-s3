@@ -1,0 +1,553 @@
+//! Multi-AccessKey IAM, Argon2id + optional TOTP console authentication, CSRF/session store,
+//! bucket visibility policies, and `storage_kit.WalWriter` append-only audit logging.
+
+import argon2
+import auth_extra
+import std.crypto
+import std.encoding
+import std.fs
+import std.json
+import std.path
+import std.rand
+import std.sync
+import std.time
+import storage_kit
+
+const MAX_AUDIT_RING: I64 = 1000
+const MAX_WAL_RECORD_BYTES: I64 = 65536
+const CONSOLE_SESSION_TTL_SEC: I64 = 3600
+
+/// Access key role governing permitted S3 operations.
+pub enum IamRole {
+	Read
+	Write
+	Admin
+}
+
+def IamRole {
+	pub fun Parse(s: String) -> ?IamRole {
+		match s.ToAsciiLower() {
+			"read" => .Some(.Read)
+			"write" => .Some(.Write)
+			"admin" => .Some(.Admin)
+			_ => .None
+		}
+	}
+
+	pub fun Name(self) -> String {
+		match self {
+			.Read => "read"
+			.Write => "write"
+			.Admin => "admin"
+		}
+	}
+}
+
+/// Bucket visibility mode (`private` by default, or `public-read`).
+pub enum BucketVisibility {
+	Private
+	PublicRead
+}
+
+def BucketVisibility {
+	pub fun Name(self) -> String {
+		match self {
+			.Private => "private"
+			.PublicRead => "public-read"
+		}
+	}
+}
+
+/// Stored IAM AccessKey credential record.
+pub struct AccessKeyRecord {
+	pub accessKey: String
+	pub secretKey: String
+	pub description: String
+	pub role: IamRole
+	pub allowedBuckets: List[String]
+	pub enabled: Bool
+	pub isRoot: Bool
+	pub createdAtUnix: I64
+}
+
+/// Authenticated Web Console session bound to a CSPRNG CSRF token.
+pub struct ConsoleSession {
+	pub sessionId: String
+	pub username: String
+	pub csrfToken: String
+	pub expiresAtUnix: I64
+}
+
+/// Single structured audit event persisted to `audit.wal` and exposed in `/_console`.
+pub struct AuditEvent {
+	pub timestampIso: String
+	pub actor: String
+	pub action: String
+	pub resource: String
+	pub outcome: String
+	pub detail: String
+}
+
+/// Bootstrap options for `IamManager` (no hardcoded default passwords!).
+pub struct IamBootstrapConfig {
+	/// `"dev"` (auto-generates CSPRNG root credentials if unset) or `"prod"` (fail-closed if unset).
+	pub mode: String = "dev"
+	pub rootAccessKey: String = ""
+	pub rootPassword: String = ""
+	/// Optional Base32-encoded TOTP secret enabling 2FA for `/_console/login`.
+	pub totpSecretBase32: String = ""
+	/// Argon2id memory in KiB (default 16384 KiB = 16 MiB; tests may pass lower valid values).
+	pub argon2MemoryKiB: U32 = 16384u32
+	/// Argon2id iterations (default 2).
+	pub argon2Iterations: U32 = 2u32
+}
+
+fun RandomHex(byteLen: I64) -> String ! S3Error {
+	let raw = match rand.Bytes(byteLen) {
+		.Ok(b) => b
+		.Err(e) => return .Err(S3Error.Internal("CSPRNG failed: " + e.ToString()))
+	}
+	.Ok(encoding.HexEncode(raw.AsSlice()))
+}
+
+struct IamState {
+	rootAccessKey: String
+	rootSecretKey: String
+	rootPasswordPhc: String
+	totpSecret: List[U8]
+	totpEnabled: Bool
+	keys: Map[String, AccessKeyRecord]
+	bucketVisibility: Map[String, BucketVisibility]
+	sessions: Map[String, ConsoleSession]
+	auditRing: List[AuditEvent]
+}
+
+/// Thread-safe IAM, console session/CSRF, bucket policy, and WAL-backed audit manager.
+pub struct IamManager {
+	state: sync.RwLock[IamState]
+	auditWal: ?storage_kit.WalWriter
+}
+
+def IamManager {
+	/// Initializes `IamManager`. In `prod` mode, fails closed if `rootAccessKey` or `rootPassword`
+	/// (`>= 12` bytes) is not explicitly configured. Never uses hardcoded default passwords.
+	pub fun New(dataDir: String, cfg: IamBootstrapConfig) -> IamManager ! S3Error {
+		let isProd = cfg.mode.ToAsciiLower() == "prod"
+		var rootUser = cfg.rootAccessKey.Trim()
+		var rootPass = cfg.rootPassword
+
+		if isProd {
+			if rootUser.Len() < 4 || rootPass.Len() < 12 {
+				return .Err(S3Error.BadRequest(
+					"InvalidConfig",
+					"prod mode requires LIN_S3_ROOT_USER (>=4 chars) and LIN_S3_ROOT_PASSWORD (>=12 chars)",
+				))
+			}
+		} else {
+			if rootUser.Len() == 0 {
+				rootUser = "LINS3" + (try RandomHex(8)).ToAsciiUpper()
+			}
+			if rootPass.Len() == 0 {
+				rootPass = try RandomHex(16)
+			}
+		}
+
+		// Hash console admin password with Argon2id (RFC 9106).
+		let memKiB = if cfg.argon2MemoryKiB < 64u32 {
+			64u32
+		} else {
+			cfg.argon2MemoryKiB
+		}
+		let iters = if cfg.argon2Iterations < 1u32 {
+			1u32
+		} else {
+			cfg.argon2Iterations
+		}
+		let params = argon2.Params.New(.Argon2id, memKiB, iters, 1u32, 32u32)
+		let phc = match argon2.HashPasswordWithParams(rootPass, params) {
+			.Ok(h) => h
+			.Err(e) => return .Err(S3Error.Internal("Argon2id hashing failed: " + e.ToString()))
+		}
+
+		var totpBytes: List[U8] = []
+		var totpEnabled = false
+		if cfg.totpSecretBase32.Trim().Len() > 0 {
+			match auth_extra.Base32Decode(cfg.totpSecretBase32.Trim()) {
+				.Ok(bs) => {
+					if bs.Len() < 10 {
+						return .Err(S3Error.BadRequest("InvalidConfig", "TOTP secret too short"))
+					}
+					totpBytes = bs
+					totpEnabled = true
+				}
+				.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "invalid Base32 TOTP secret: " + e.ToString()))
+			}
+		}
+
+		let now = time.SystemTime.Now().UnixSeconds()
+		let keys: Map[String, AccessKeyRecord] = [:]
+		keys.Set(rootUser, AccessKeyRecord{
+			accessKey: rootUser
+			secretKey: rootPass
+			description: "root administrator"
+			role: .Admin
+			allowedBuckets: ["*"]
+			enabled: true
+			isRoot: true
+			createdAtUnix: now
+		})
+
+		var walOpt: ?storage_kit.WalWriter = .None
+		if dataDir.Len() > 0 {
+			_ = fs.EnsureDir(dataDir)
+			let walPath = path.Path.New(dataDir).Join("audit.wal").AsString()
+			if let .Ok(w) = storage_kit.WalWriter.Open(walPath, MAX_WAL_RECORD_BYTES) {
+				walOpt = .Some(w)
+			}
+		}
+
+		let init = IamState{
+			rootAccessKey: rootUser
+			rootSecretKey: rootPass
+			rootPasswordPhc: phc
+			totpSecret: totpBytes
+			totpEnabled: totpEnabled
+			keys: keys
+			bucketVisibility: [:]
+			sessions: [:]
+			auditRing: []
+		}
+		.Ok(IamManager{ state: sync.RwLock[IamState].New(init); auditWal: walOpt })
+	}
+
+	/// Returns the bootstrapped root AccessKey ID and SecretKey (for dev startup banner / tests).
+	pub fun RootCredentials(self) -> struct(String, String) {
+		var g = self.state.Read()
+		let res = .(g.Get().rootAccessKey, g.Get().rootSecretKey)
+		g.Unlock()
+		res
+	}
+
+	/// Returns `true` if TOTP 2FA is enabled for console admin logins.
+	pub fun IsTotpEnabled(self) -> Bool {
+		var g = self.state.Read()
+		let v = g.Get().totpEnabled
+		g.Unlock()
+		v
+	}
+
+	/// Looks up an active (enabled) secret key for SigV4 verification.
+	pub fun LookupActiveSecret(self, accessKey: String) -> ?String {
+		var g = self.state.Read()
+		let res: ?String = match g.Get().keys.Get(accessKey) {
+			.Some(rec) => if rec.enabled {
+				.Some(rec.secretKey)
+			} else {
+				.None
+			}
+			.None => .None
+		}
+		g.Unlock()
+		res
+	}
+
+	/// Checks whether `accessKey` is authorized to perform `action` (`"read"`, `"write"`, `"admin"`) on `bucket`.
+	pub fun AuthorizeBucket(self, accessKey: String, bucket: String, action: String) -> Bool {
+		var g = self.state.Read()
+		let recOpt = g.Get().keys.Get(accessKey)
+		g.Unlock()
+		let rec = match recOpt {
+			.Some(r) => r
+			.None => return false
+		}
+		if !rec.enabled {
+			return false
+		}
+		let roleOk = match rec.role {
+			.Admin => true
+			.Write => action == "read" || action == "write"
+			.Read => action == "read"
+		}
+		if !roleOk {
+			return false
+		}
+		if bucket.Len() == 0 {
+			return true
+		}
+		for allowed in rec.allowedBuckets {
+			if allowed == "*" || allowed == bucket {
+				return true
+			}
+		}
+		false
+	}
+
+	/// Creates a new scoped IAM AccessKey with CSPRNG key/secret.
+	pub fun CreateAccessKey(
+		self,
+		description: String,
+		role: IamRole,
+		allowedBuckets: List[String],
+	) -> AccessKeyRecord ! S3Error {
+		let ak = "LS3K" + (try RandomHex(8)).ToAsciiUpper()
+		let sk = try RandomHex(20)
+		let scope = if allowedBuckets.Len() == 0 {
+			["*"]
+		} else {
+			allowedBuckets
+		}
+		let rec = AccessKeyRecord{
+			accessKey: ak
+			secretKey: sk
+			description: description
+			role: role
+			allowedBuckets: scope
+			enabled: true
+			isRoot: false
+			createdAtUnix: time.SystemTime.Now().UnixSeconds()
+		}
+		var g = self.state.Write()
+		g.Get().keys.Set(ak, rec)
+		g.Unlock()
+		self.RecordAudit("admin", "CreateAccessKey", ak, "ok", "role=" + role.Name())
+		.Ok(rec)
+	}
+
+	/// Enables or disables a non-root AccessKey.
+	pub fun SetAccessKeyEnabled(self, accessKey: String, enabled: Bool) -> Unit ! S3Error {
+		var g = self.state.Write()
+		let st = g.Get()
+		let rec = match st.keys.Get(accessKey) {
+			.Some(r) => r
+			.None => {
+				g.Unlock()
+				return .Err(S3Error.BadRequest("NoSuchEntity", "access key not found"))
+			}
+		}
+		if rec.isRoot {
+			g.Unlock()
+			return .Err(S3Error.AccessDenied("cannot disable root access key"))
+		}
+		var updated = rec
+		updated.enabled = enabled
+		st.keys.Set(accessKey, updated)
+		g.Unlock()
+		self.RecordAudit(
+			"admin",
+			if enabled {
+				"EnableAccessKey"
+			} else {
+				"DisableAccessKey"
+			},
+			accessKey,
+			"ok",
+			"",
+		)
+		.Ok(.())
+	}
+
+	/// Permanently revokes and deletes a non-root AccessKey.
+	pub fun RevokeAccessKey(self, accessKey: String) -> Unit ! S3Error {
+		var g = self.state.Write()
+		let st = g.Get()
+		let rec = match st.keys.Get(accessKey) {
+			.Some(r) => r
+			.None => {
+				g.Unlock()
+				return .Err(S3Error.BadRequest("NoSuchEntity", "access key not found"))
+			}
+		}
+		if rec.isRoot {
+			g.Unlock()
+			return .Err(S3Error.AccessDenied("cannot revoke root access key"))
+		}
+		_ = st.keys.Delete(accessKey)
+		g.Unlock()
+		self.RecordAudit("admin", "RevokeAccessKey", accessKey, "ok", "")
+		.Ok(.())
+	}
+
+	/// Returns all IAM AccessKey records sorted by accessKey ID (secrets masked by console).
+	pub fun ListAccessKeys(self) -> List[AccessKeyRecord] {
+		var g = self.state.Read()
+		let names = SortStringList(g.Get().keys.Keys())
+		let out = List[AccessKeyRecord].WithCapacity(names.Len())
+		for n in names {
+			if let .Some(r) = g.Get().keys.Get(n) {
+				out.Push(r)
+			}
+		}
+		g.Unlock()
+		out
+	}
+
+	/// Sets bucket visibility (`Private` or `PublicRead`).
+	pub fun SetBucketVisibility(self, bucket: String, vis: BucketVisibility) -> Unit ! S3Error {
+		try ValidateBucketName(bucket)
+		var g = self.state.Write()
+		g.Get().bucketVisibility.Set(bucket, vis)
+		g.Unlock()
+		self.RecordAudit("admin", "SetBucketVisibility", bucket, "ok", vis.Name())
+		.Ok(.())
+	}
+
+	/// Returns bucket visibility (defaults to `.Private`).
+	pub fun GetBucketVisibility(self, bucket: String) -> BucketVisibility {
+		var g = self.state.Read()
+		let vis = g.Get().bucketVisibility.Get(bucket) ?? .Private
+		g.Unlock()
+		vis
+	}
+
+	// --- Console Argon2id + Optional TOTP Login & CSRF Session Management ---
+
+	/// Verifies console admin credentials (Argon2id password + optional TOTP code) and issues a session.
+	pub fun AuthenticateConsole(
+		self,
+		username: String,
+		password: String,
+		totpCode: String,
+		nowUnix: I64,
+	) -> ConsoleSession ! S3Error {
+		var g = self.state.Read()
+		let rootUser = g.Get().rootAccessKey
+		let phc = g.Get().rootPasswordPhc
+		let totpEnabled = g.Get().totpEnabled
+		let totpSecret = g.Get().totpSecret
+		g.Unlock()
+
+		let userOk = crypto.ConstantTimeEq(username.Bytes(), rootUser.Bytes())
+		let passOk = match argon2.VerifyPassword(password, phc) {
+			.Ok(ok) => ok
+			.Err(_) => false
+		}
+		if !userOk || !passOk {
+			self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "invalid credentials")
+			return .Err(S3Error.AccessDenied("invalid username or password"))
+		}
+		if totpEnabled {
+			let codeOk = auth_extra.VerifyTotpAt(totpSecret.AsSlice(), totpCode.Trim(), nowUnix, 1, 30, 6, .Sha1)
+			if !codeOk {
+				self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "invalid TOTP")
+				return .Err(S3Error.AccessDenied("invalid TOTP code"))
+			}
+		}
+
+		let sid = try RandomHex(24)
+		let csrf = try RandomHex(16)
+		let sess = ConsoleSession{
+			sessionId: sid
+			username: rootUser
+			csrfToken: csrf
+			expiresAtUnix: nowUnix + CONSOLE_SESSION_TTL_SEC
+		}
+		var wg = self.state.Write()
+		wg.Get().sessions.Set(sid, sess)
+		wg.Unlock()
+		self.RecordAudit(rootUser, "ConsoleLogin", "/_console/login", "ok", "")
+		.Ok(sess)
+	}
+
+	/// Validates a console session cookie ID against TTL.
+	pub fun ValidateSession(self, sessionId: String, nowUnix: I64) -> ?ConsoleSession {
+		if sessionId.Len() == 0 {
+			return .None
+		}
+		var g = self.state.Read()
+		let opt = g.Get().sessions.Get(sessionId)
+		g.Unlock()
+		match opt {
+			.Some(s) => {
+				if nowUnix <= s.expiresAtUnix {
+					.Some(s)
+				} else {
+					self.LogoutSession(sessionId)
+					.None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	/// Validates a CSRF token in constant time against `session.csrfToken`.
+	pub fun VerifyCsrf(self, session: ConsoleSession, candidate: String) -> Bool {
+		candidate.Len() > 0 && crypto.ConstantTimeEq(candidate.Bytes(), session.csrfToken.Bytes())
+	}
+
+	/// Destroys a console session.
+	pub fun LogoutSession(self, sessionId: String) {
+		var g = self.state.Write()
+		_ = g.Get().sessions.Delete(sessionId)
+		g.Unlock()
+	}
+
+	// --- Append-Only WAL Audit Log ---
+
+	/// Appends an audit event to the CRC32C-protected WAL (`audit.wal`) and in-memory ring.
+	pub fun RecordAudit(self, actor: String, action: String, resource: String, outcome: String, detail: String) {
+		let now = time.SystemTime.Now().UnixSeconds()
+		let ev = AuditEvent{
+			timestampIso: FormatIso8601Utc(now)
+			actor: actor
+			action: action
+			resource: resource
+			outcome: outcome
+			detail: detail
+		}
+		let m: Map[String, json.Value] = [:]
+		m.Set("ts", .Str(ev.timestampIso))
+		m.Set("actor", .Str(ev.actor))
+		m.Set("action", .Str(ev.action))
+		m.Set("resource", .Str(ev.resource))
+		m.Set("outcome", .Str(ev.outcome))
+		m.Set("detail", .Str(ev.detail))
+		let line = json.Value.Obj(m).Stringify()
+
+		if let .Some(wal) = self.auditWal {
+			_ = wal.Append(line.Bytes())
+		}
+
+		var g = self.state.Write()
+		let ring = g.Get().auditRing
+		if ring.Len() >= MAX_AUDIT_RING {
+			let trimmed = List[AuditEvent].WithCapacity(MAX_AUDIT_RING)
+			var i: I64 = 1
+			for i < ring.Len() {
+				trimmed.Push(ring[i])
+				i += 1
+			}
+			trimmed.Push(ev)
+			g.Get().auditRing = trimmed
+		} else {
+			ring.Push(ev)
+			g.Get().auditRing = ring
+		}
+		g.Unlock()
+	}
+
+	/// Returns up to `limit` most recent audit events (newest first).
+	pub fun RecentAuditEvents(self, limit: I64) -> List[AuditEvent] {
+		var g = self.state.Read()
+		let ring = g.Get().auditRing
+		let take = if limit <= 0 || limit > ring.Len() {
+			ring.Len()
+		} else {
+			limit
+		}
+		let out = List[AuditEvent].WithCapacity(take)
+		var idx = ring.Len() - 1
+		for idx >= 0 && out.Len() < take {
+			out.Push(ring[idx])
+			idx -= 1
+		}
+		g.Unlock()
+		out
+	}
+
+	/// Closes the underlying audit WAL cleanly.
+	pub fun Close(self) {
+		if let .Some(wal) = self.auditWal {
+			_ = wal.Close()
+		}
+	}
+}

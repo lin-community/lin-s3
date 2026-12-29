@@ -1,0 +1,386 @@
+@file:When(BuildTarget.IS_TEST)
+
+import auth_extra
+import std.fs
+import std.hash
+import std.http
+import std.testing
+import std.time
+
+fun FastDevConfig(dir: String) -> S3ServerConfig {
+	S3ServerConfig{
+		dataDir: dir
+		region: "us-east-1"
+		iam: IamBootstrapConfig{
+			mode: "dev"
+			rootAccessKey: "ROOTKEY123"
+			rootPassword: "SuperSecretPassword123!"
+			argon2MemoryKiB: 64u32
+			argon2Iterations: 1u32
+		}
+		autoHealOnRead: true
+	}
+}
+
+fun SignedReq(
+	method: String,
+	rawPath: String,
+	rawQuery: String,
+	body: String,
+	ak: String,
+	sk: String,
+	nowUnix: I64,
+) -> http.Request {
+	let target = if rawQuery.Len() > 0 {
+		rawPath + "?" + rawQuery
+	} else {
+		rawPath
+	}
+	let hdrs = SignRequestV4(method, rawPath, rawQuery, "127.0.0.1:9000", body.Bytes(), ak, sk, "us-east-1", nowUnix)
+	http.Request{
+		method: method
+		path: target
+		headers: hdrs
+		body: body
+	}
+}
+
+@Test
+fun TestPathTraversalAndNameValidation(t: ^testing.Test) {
+	let badBuckets = ["", "ab", "UPPER", "bad_bucket", "-start", "end-", "a..b", "a/b", "a\\b"]
+	for b in badBuckets {
+		t.Assert(ValidateBucketName(b).IsErr())
+	}
+	t.Assert(ValidateBucketName("my-bucket-01").IsOk())
+
+	let badKeys = [
+		"", "/leading", "trailing/", "../etc/passwd", "a/../../b", "a/./b", "a//b", "win\\path.txt",
+		"null\0byte.txt", "ctrl\x07.txt", "reserved.shard", "reserved.meta.json", "bad.tmp.123",
+	]
+	for k in badKeys {
+		t.Assert(ValidateObjectKey(k).IsErr())
+	}
+	t.Assert(ValidateObjectKey("photos/2026/lin-logo.png").IsOk())
+}
+
+@Test
+fun TestErasureStoreRs4Plus2BitRotAndSelfHealing(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let store = match ErasureStore.Open(dir) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("ErasureStore.Open failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(store.HealthyDiskCount(), 6)
+	match store.CreateBucket("media") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("CreateBucket failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Build 17 KiB deterministic binary payload (not divisible by 4 to exercise padding).
+	let payload = List[U8].WithCapacity(17411)
+	var i: I64 = 0
+	for i < 17411 {
+		payload.Push(((i * 37 + 13) % 251) as U8)
+		i += 1
+	}
+	let origSha = hash.Sha256Hex(payload.AsSlice())
+
+	let meta = match store.PutObject("media", "blobs/sample.bin", payload, PutObjectOptions{}) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("PutObject failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(meta.size, 17411)
+	t.Equal(meta.shardSha256.Len(), 6)
+
+	// 1. Delete shard d0 AND bit-flip 1 byte in shard d1 (2 simultaneous faults -> RS 4+2 tolerates 2!).
+	let p0 = store.ShardPath(0, "media", "blobs/sample.bin")
+	let p1 = store.ShardPath(1, "media", "blobs/sample.bin")
+	_ = fs.Remove(p0)
+	let d1Raw = match fs.ReadBytes(p1) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ReadBytes d1 failed: " + e.ToString())
+			return
+		}
+	}
+	d1Raw[42] = d1Raw[42] ^ 0xFFu8
+	_ = fs.WriteBytes(p1, d1Raw.AsSlice())
+
+	// Read with autoHeal=false first: must reconstruct bit-identically!
+	let recOnly = match store.GetObject("media", "blobs/sample.bin", false) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("GetObject under 2 faults failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(recOnly.reconstructed)
+	t.Equal(recOnly.healedShards, 0)
+	t.Equal(hash.Sha256Hex(recOnly.data.AsSlice()), origSha)
+
+	// Now trigger explicit HealBucket -> repairs both d0 and d1 back to clean SHA-256 on disk!
+	let healRep = match store.HealBucket("media") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("HealBucket failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(healRep.healedObjects, 1)
+	t.Equal(healRep.healedShards, 2)
+	let d0After: List[U8] = match fs.ReadBytes(p0) {
+		.Ok(b) => b
+		.Err(_) => List[U8].New()
+	}
+	let d1After: List[U8] = match fs.ReadBytes(p1) {
+		.Ok(b) => b
+		.Err(_) => List[U8].New()
+	}
+	t.Equal(hash.Sha256Hex(d0After.AsSlice()), meta.shardSha256[0])
+	t.Equal(hash.Sha256Hex(d1After.AsSlice()), meta.shardSha256[1])
+
+	// 2. Losing >2 shards (3 shards deleted: d0, d1, d2) MUST fail explicitly!
+	_ = fs.Remove(store.ShardPath(0, "media", "blobs/sample.bin"))
+	_ = fs.Remove(store.ShardPath(1, "media", "blobs/sample.bin"))
+	_ = fs.Remove(store.ShardPath(2, "media", "blobs/sample.bin"))
+	match store.GetObject("media", "blobs/sample.bin", false) {
+		.Ok(_) => t.Fail("expected error when 3 of 6 shards are lost")
+		.Err(e) => t.Equal(e.status, 500)
+	}
+}
+
+@Test
+fun TestSigV4AndPresignedUrlSecurity(t: ^testing.Test) {
+	let now: I64 = 1750000000
+	let ak = "AKTEST01"
+	let sk = "SecretKeyForSigV4Test999"
+	let lookup: (String) -> ?String = (k) => if k == ak { .Some(sk) } else { .None }
+
+	// Valid SigV4 header
+	let body = "hello-sigv4"
+	let hdrs = SignRequestV4("PUT", "/b1/obj.txt", "", "localhost:9000", body.Bytes(), ak, sk, "us-east-1", now)
+	match VerifySigV4Header("PUT", "/b1/obj.txt", [], hdrs, body.Bytes(), "us-east-1", now, lookup) {
+		.Ok(r) => t.Equal(r.accessKey, ak)
+		.Err(e) => t.Fail("valid SigV4 failed: " + e.ToString())
+	}
+
+	// Tampered body triggers XAmzContentSHA256Mismatch (400)
+	match VerifySigV4Header("PUT", "/b1/obj.txt", [], hdrs, "tampered".Bytes(), "us-east-1", now, lookup) {
+		.Ok(_) => t.Fail("expected content sha256 mismatch")
+		.Err(e) => t.Equal(e.code, "XAmzContentSHA256Mismatch")
+	}
+
+	// Clock skew > 15 minutes (+901s) triggers RequestTimeTooSkewed (403)
+	match VerifySigV4Header("PUT", "/b1/obj.txt", [], hdrs, body.Bytes(), "us-east-1", now + 901, lookup) {
+		.Ok(_) => t.Fail("expected RequestTimeTooSkewed")
+		.Err(e) => t.Equal(e.code, "RequestTimeTooSkewed")
+	}
+
+	// Wrong secret fails signature verification
+	let wrongLookup: (String) -> ?String = (_k) => .Some("WrongSecret")
+	match VerifySigV4Header("PUT", "/b1/obj.txt", [], hdrs, body.Bytes(), "us-east-1", now, wrongLookup) {
+		.Ok(_) => t.Fail("expected SignatureDoesNotMatch")
+		.Err(e) => t.Equal(e.code, "SignatureDoesNotMatch")
+	}
+
+	// Presigned URL: valid at now+100, expired at now+301, tampered signature rejected!
+	let presigned = PresignPathV4("GET", "/b1/obj.txt", "localhost:9000", ak, sk, "us-east-1", now, 300)
+	let pq = SplitPathAndQuery(presigned)
+	let pairs = ParseQueryPairs(pq.1)
+	let pHdrs: Map[String, String] = [:]
+	pHdrs.Set("host", "localhost:9000")
+
+	t.Assert(VerifyPresignedUrl("GET", pq.0, pairs, pHdrs, "us-east-1", now + 100, lookup).IsOk())
+	match VerifyPresignedUrl("GET", pq.0, pairs, pHdrs, "us-east-1", now + 301, lookup) {
+		.Ok(_) => t.Fail("expected expired presigned URL to fail")
+		.Err(e) => t.Equal(e.status, 403)
+	}
+	match VerifyPresignedUrl("GET", "/b1/other.txt", pairs, pHdrs, "us-east-1", now + 10, lookup) {
+		.Ok(_) => t.Fail("expected tampered path on presigned URL to fail")
+		.Err(e) => t.Equal(e.code, "SignatureDoesNotMatch")
+	}
+}
+
+@Test
+fun TestIamProdFailClosedTotpAndConsoleCsrf(t: ^testing.Test) {
+	// 1. Prod mode without root credentials MUST fail closed!
+	let prodDir = t.TempDir()
+	match IamManager.New(prodDir, IamBootstrapConfig{ mode: "prod" }) {
+		.Ok(_) => t.Fail("prod mode must fail closed when root password is missing")
+		.Err(e) => t.Equal(e.code, "InvalidConfig")
+	}
+
+	// 2. Argon2id + TOTP Console login, CSP nonce, HttpOnly SameSite=Strict, CSRF fail-closed!
+	let dir = t.TempDir()
+	let totpB32 = "JBSWY3DPEHPK3PXP"
+	var cfg = FastDevConfig(dir)
+	cfg.iam.totpSecretBase32 = totpB32
+	let srv = match S3Server.New(cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("S3Server.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	// Unauthenticated GET /_console redirects to login; POST /_console/buckets/create returns 401.
+	let unauthGet = srv.HandleRequest(http.Request.New("GET", "/_console"))
+	t.Equal(unauthGet.status, 302)
+	let unauthPost = srv.HandleRequest(http.Request.New("POST", "/_console/buckets/create"))
+	t.Equal(unauthPost.status, 401)
+
+	// Login with wrong TOTP returns 401.
+	let badLogin = srv.HandleRequest(http.Request
+		.New("POST", "/_console/login")
+		.WithBody("username=ROOTKEY123&password=SuperSecretPassword123!&totp=000000"))
+	t.Equal(badLogin.status, 401)
+
+	// Login with valid Argon2id password + valid TOTP succeeds!
+	let secretBytes = match auth_extra.Base32Decode(totpB32) {
+		.Ok(b) => b
+		.Err(_) => return
+	}
+	let now = time.SystemTime.Now().UnixSeconds()
+	let code = match auth_extra.TotpAt(secretBytes.AsSlice(), now, 30, 6, .Sha1) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	let okLogin = srv.HandleRequest(http.Request
+		.New("POST", "/_console/login")
+		.WithBody("username=ROOTKEY123&password=SuperSecretPassword123!&totp=" + code))
+	t.Equal(okLogin.status, 302)
+	let setCookie = LookupHeaderCI(okLogin.headers, "set-cookie") ?? ""
+	t.Assert(setCookie.Contains("HttpOnly"))
+	t.Assert(setCookie.Contains("SameSite=Strict"))
+
+	// Extract session cookie and load /_console -> 200 with CSP nonce header!
+	let semiParts = SplitByChar(setCookie, b';')
+	let cookiePair = semiParts[0]
+	let authHdrs: Map[String, String] = [:]
+	authHdrs.Set("Cookie", cookiePair)
+	let dash = srv.HandleRequest(http.Request{
+		method: "GET"
+		path: "/_console"
+		headers: authHdrs
+		body: ""
+	})
+	t.Equal(dash.status, 200)
+	let csp = LookupHeaderCI(dash.headers, "content-security-policy") ?? ""
+	t.Assert(csp.Contains("nonce-"))
+
+	// Mutating POST with valid session but missing/wrong CSRF token MUST return 403!
+	let badCsrf = srv.HandleRequest(http.Request{
+		method: "POST"
+		path: "/_console/buckets/create"
+		headers: authHdrs
+		body: "bucket=evil&csrf=wrong"
+	})
+	t.Equal(badCsrf.status, 403)
+}
+
+@Test
+fun TestS3ApiEndToEndCrudRangeWormMultipartAndMetrics(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let srv = match S3Server.New(FastDevConfig(dir)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("S3Server.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	// 1. /healthz, /readyz, /metrics
+	t.Equal(srv.HandleRequest(http.Request.New("GET", "/healthz")).status, 200)
+	t.Equal(srv.HandleRequest(http.Request.New("GET", "/readyz")).status, 200)
+	let metricsResp = srv.HandleRequest(http.Request.New("GET", "/metrics"))
+	t.Equal(metricsResp.status, 200)
+	t.Assert(metricsResp.body.Contains("lin_s3_healthy_disks"))
+
+	// 2. CreateBucket + PutObject + non-empty DeleteBucket (409 BucketNotEmpty)
+	t.Equal(srv.HandleRequest(SignedReq("PUT", "/app-data", "", "", ak, sk, now)).status, 200)
+	let putResp = srv.HandleRequest(SignedReq("PUT", "/app-data/docs/hello.txt", "", "0123456789abcdef", ak, sk, now))
+	t.Equal(putResp.status, 200)
+	let etag = LookupHeaderCI(putResp.headers, "etag") ?? ""
+	t.Assert(etag.Len() > 10)
+
+	let delNonEmpty = srv.HandleRequest(SignedReq("DELETE", "/app-data", "", "", ak, sk, now))
+	t.Equal(delNonEmpty.status, 409)
+	t.Assert(delNonEmpty.body.Contains("BucketNotEmpty"))
+
+	// 3. Range 206, invalid Range 416, and If-None-Match 304
+	let rangeReq = SignedReq("GET", "/app-data/docs/hello.txt", "", "", ak, sk, now)
+	rangeReq.headers.Set("Range", "bytes=4-9")
+	let rangeResp = srv.HandleRequest(rangeReq)
+	t.Equal(rangeResp.status, 206)
+	t.Equal(rangeResp.body, "456789")
+
+	let badRangeReq = SignedReq("GET", "/app-data/docs/hello.txt", "", "", ak, sk, now)
+	badRangeReq.headers.Set("Range", "bytes=999-1000")
+	t.Equal(srv.HandleRequest(badRangeReq).status, 416)
+
+	let inmReq = SignedReq("GET", "/app-data/docs/hello.txt", "", "", ak, sk, now)
+	inmReq.headers.Set("If-None-Match", etag)
+	t.Equal(srv.HandleRequest(inmReq).status, 304)
+
+	// 4. Object Lock WORM: DeleteObject returns 403 AccessDenied
+	let wormPut = SignedReq("PUT", "/app-data/locked.bin", "", "immutable-record", ak, sk, now)
+	wormPut.headers.Set("x-amz-object-lock-mode", "COMPLIANCE")
+	wormPut.headers.Set("x-amz-object-lock-retain-until-date", FormatIso8601Utc(now + 3600))
+	t.Equal(srv.HandleRequest(wormPut).status, 200)
+	let wormDel = srv.HandleRequest(SignedReq("DELETE", "/app-data/locked.bin", "", "", ak, sk, now))
+	t.Equal(wormDel.status, 403)
+	t.Assert(wormDel.body.Contains("AccessDenied"))
+
+	// 5. XML escaping in ListObjectsV2 (special chars in key)
+	t.Equal(srv.HandleRequest(SignedReq("PUT", "/app-data/a&b<c>.txt", "", "x", ak, sk, now)).status, 200)
+	let listResp = srv.HandleRequest(SignedReq("GET", "/app-data", "list-type=2", "", ak, sk, now))
+	t.Equal(listResp.status, 200)
+	t.Assert(listResp.body.Contains("a&amp;b&lt;c&gt;.txt"))
+
+	// 6. 3-Part Multipart Upload + CompleteMultipartUpload + byte-exact readback
+	let initResp = srv.HandleRequest(SignedReq("POST", "/app-data/multi.bin", "uploads=", "", ak, sk, now))
+	t.Equal(initResp.status, 200)
+	let uStart = FindSubstringIndex(initResp.body, "<UploadId>") + 10
+	let uEnd = FindSubstringIndex(initResp.body, "</UploadId>")
+	let uploadId = initResp.body.Slice(uStart, uEnd)
+
+	let p1Resp = srv.HandleRequest(SignedReq("PUT", "/app-data/multi.bin", "partNumber=1&uploadId=" + uploadId, "PART-ONE|", ak, sk, now))
+	let p2Resp = srv.HandleRequest(SignedReq("PUT", "/app-data/multi.bin", "partNumber=2&uploadId=" + uploadId, "PART-TWO|", ak, sk, now))
+	let p3Resp = srv.HandleRequest(SignedReq("PUT", "/app-data/multi.bin", "partNumber=3&uploadId=" + uploadId, "PART-THREE", ak, sk, now))
+	t.Equal(p1Resp.status, 200)
+	t.Equal(p2Resp.status, 200)
+	t.Equal(p3Resp.status, 200)
+
+	let e1 = LookupHeaderCI(p1Resp.headers, "etag") ?? ""
+	let e2 = LookupHeaderCI(p2Resp.headers, "etag") ?? ""
+	let e3 = LookupHeaderCI(p3Resp.headers, "etag") ?? ""
+	let completeXml = "<CompleteMultipartUpload>" + "<Part><PartNumber>1</PartNumber><ETag>" + e1 +
+		"</ETag></Part>" + "<Part><PartNumber>2</PartNumber><ETag>" + e2 + "</ETag></Part>" +
+		"<Part><PartNumber>3</PartNumber><ETag>" + e3 + "</ETag></Part>" +
+		"</CompleteMultipartUpload>"
+	let compResp = srv.HandleRequest(SignedReq("POST", "/app-data/multi.bin", "uploadId=" + uploadId, completeXml, ak, sk, now))
+	t.Equal(compResp.status, 200)
+
+	let getMulti = srv.HandleRequest(SignedReq("GET", "/app-data/multi.bin", "", "", ak, sk, now))
+	t.Equal(getMulti.status, 200)
+	t.Equal(getMulti.body, "PART-ONE|PART-TWO|PART-THREE")
+}

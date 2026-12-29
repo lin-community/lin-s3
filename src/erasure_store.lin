@@ -1,0 +1,1037 @@
+//! Production-grade k=4, m=2 Reed-Solomon erasure-coded object store (`d0..d5`)
+//! with per-shard SHA-256 bit-rot verification, atomic temp+rename writes,
+//! on-demand/auto self-healing, strict bucket/key traversal guards, and WORM Object Lock.
+
+import erasure
+import magic_mime
+import std.fs
+import std.hash
+import std.json
+import std.path
+import std.sync
+import std.time
+import storage_kit
+import uuid
+
+/// Number of Reed-Solomon data shards (`k = 4`).
+pub const RS_DATA_SHARDS: I64 = 4
+
+/// Number of Reed-Solomon parity shards (`m = 2`).
+pub const RS_PARITY_SHARDS: I64 = 2
+
+/// Total erasure shard disks (`d0..d5`).
+pub const RS_TOTAL_SHARDS: I64 = 6
+
+/// Maximum allowed single object size (64 MiB default in v0.1).
+pub const MAX_OBJECT_BYTES: I64 = 67108864
+
+/// Maximum keys returned per `ListObjectsV2` page.
+pub const MAX_LIST_KEYS: I64 = 1000
+
+// --- Strict Bucket & Object Key Validation (Path Traversal Prevention) ---
+
+/// Validates an S3 bucket name (`3..63` lowercase ASCII `[a-z0-9-]`, starts/ends alnum, no `..`).
+pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
+	let n = bucket.Len()
+	if n < 3 || n > 63 {
+		return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name length must be 3..63"))
+	}
+	let first = bucket.ByteAt(0)
+	let last = bucket.ByteAt(n - 1)
+	let firstOk = (first >= b'a' && first <= b'z') || (first >= b'0' && first <= b'9')
+	let lastOk = (last >= b'a' && last <= b'z') || (last >= b'0' && last <= b'9')
+	if !firstOk || !lastOk {
+		return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name must start and end with lowercase letter or digit"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bucket.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-'
+		if !ok {
+			return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name contains forbidden character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates an S3 object key (`1..1024` bytes), strictly rejecting NUL, control bytes,
+/// leading `/`, backslashes, empty segments (`//`), and `.` or `..` traversal segments.
+pub fun ValidateObjectKey(key: String) -> Unit ! S3Error {
+	let n = key.Len()
+	if n == 0 || n > 1024 {
+		return .Err(S3Error.BadRequest("InvalidArgument", "object key length must be 1..1024 bytes"))
+	}
+	if key.ByteAt(0) == b'/' || key.ByteAt(n - 1) == b'/' {
+		return .Err(S3Error.BadRequest("InvalidArgument", "object key must not start or end with '/'"))
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || key.ByteAt(i) == b'/' {
+			let segLen = i - segStart
+			if segLen == 0 {
+				return .Err(S3Error.BadRequest("InvalidArgument", "object key contains empty path segment"))
+			}
+			let seg = key.Slice(segStart, i)
+			if seg == "." || seg == ".." {
+				return .Err(S3Error.BadRequest("InvalidArgument", "object key path traversal segment rejected"))
+			}
+			if seg.EndsWith(".shard") || seg.EndsWith(".meta.json") || seg.Contains(".tmp.") {
+				return .Err(S3Error.BadRequest("InvalidArgument", "object key uses reserved internal suffix"))
+			}
+			segStart = i + 1
+		} else {
+			let b = key.ByteAt(i)
+			if b == 0u8 || b < 32u8 || b == 127u8 || b == b'\\' {
+				return .Err(S3Error.BadRequest("InvalidArgument", "object key contains forbidden control or backslash byte"))
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+// --- Data Models ---
+
+/// Persisted object metadata replicated across `d0..d5`.
+pub struct ObjectMeta {
+	pub bucket: String
+	pub key: String
+	pub size: I64
+	pub shardSize: I64
+	pub etag: String
+	pub contentType: String
+	pub lastModifiedUnix: I64
+	pub lastModifiedIso: String
+	pub shardSha256: List[String]
+	pub customMeta: Map[String, String]
+	pub retainUntilUnix: I64 = 0
+	pub lockMode: String = ""
+	pub crc32c: U32 = 0u32
+}
+
+/// Bucket metadata tracked by `ErasureStore`.
+pub struct BucketMeta {
+	pub name: String
+	pub createdAtUnix: I64
+	pub createdAtIso: String
+}
+
+/// Result returned by `ErasureStore.GetObject`.
+pub struct ObjectReadResult {
+	pub meta: ObjectMeta
+	pub data: List[U8]
+	pub reconstructed: Bool
+	pub healedShards: I64
+}
+
+/// Page returned by `ErasureStore.ListObjectsV2`.
+pub struct ListObjectsResult {
+	pub bucket: String
+	pub prefix: String
+	pub delimiter: String
+	pub maxKeys: I64
+	pub isTruncated: Bool
+	pub nextContinuationToken: String
+	pub contents: List[ObjectMeta]
+	pub commonPrefixes: List[String]
+}
+
+/// Per-disk (`d0..d5`) health status.
+pub struct DiskStatus {
+	pub diskId: String
+	pub path: String
+	pub online: Bool
+}
+
+/// Summary returned by `HealObject` or `HealBucket`.
+pub struct HealReport {
+	pub scannedObjects: I64 = 0
+	pub healthyObjects: I64 = 0
+	pub healedObjects: I64 = 0
+	pub unrecoverableObjects: I64 = 0
+	pub healedShards: I64 = 0
+}
+
+/// Options attached when writing an object (`PutObject`).
+pub struct PutObjectOptions {
+	pub contentType: String = ""
+	pub customMeta: Map[String, String] = [:]
+	pub retainUntilUnix: I64 = 0
+	pub lockMode: String = ""
+	pub etagOverride: String = ""
+}
+
+// --- Metadata JSON Codec ---
+
+fun EncodeObjectMetaJson(m: ObjectMeta) -> String {
+	let root: Map[String, json.Value] = [:]
+	root.Set("bucket", .Str(m.bucket))
+	root.Set("key", .Str(m.key))
+	root.Set("size", .Int(m.size))
+	root.Set("shardSize", .Int(m.shardSize))
+	root.Set("etag", .Str(m.etag))
+	root.Set("contentType", .Str(m.contentType))
+	root.Set("lastModifiedUnix", .Int(m.lastModifiedUnix))
+	root.Set("lastModifiedIso", .Str(m.lastModifiedIso))
+	root.Set("retainUntilUnix", .Int(m.retainUntilUnix))
+	root.Set("lockMode", .Str(m.lockMode))
+	root.Set("crc32c", .Int(m.crc32c as I64))
+
+	let shArr: List[json.Value] = []
+	for h in m.shardSha256 {
+		shArr.Push(.Str(h))
+	}
+	root.Set("shardSha256", .Arr(shArr))
+
+	let cmObj: Map[String, json.Value] = [:]
+	for k, v in m.customMeta {
+		cmObj.Set(k, .Str(v))
+	}
+	root.Set("customMeta", .Obj(cmObj))
+	json.Value.Obj(root).Stringify()
+}
+
+fun DecodeObjectMetaJson(raw: String) -> ObjectMeta ! S3Error {
+	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 16 }
+	let root = match json.ParseWith(raw, opts) {
+		.Ok(v) => v
+		.Err(e) => return .Err(S3Error.Internal("corrupt object metadata JSON: " + e.ToString()))
+	}
+	let bucket = root.GetStr("bucket") ?? ""
+	let key = root.GetStr("key") ?? ""
+	let size = root.GetInt("size") ?? -1
+	let shardSize = root.GetInt("shardSize") ?? -1
+	let etag = root.GetStr("etag") ?? ""
+	let contentType = root.GetStr("contentType") ?? "application/octet-stream"
+	let lastModUnix = root.GetInt("lastModifiedUnix") ?? 0
+	let lastModIso = root.GetStr("lastModifiedIso") ?? ""
+	let retainUntil = root.GetInt("retainUntilUnix") ?? 0
+	let lockMode = root.GetStr("lockMode") ?? ""
+	let crc32c = (root.GetInt("crc32c") ?? 0) as U32
+
+	let shaList: List[String] = []
+	if let .Some(arr) = root.GetArr("shardSha256") {
+		for item in arr {
+			if let .Some(s) = item.AsStr() {
+				shaList.Push(s)
+			}
+		}
+	}
+	if bucket.Len() == 0 || key.Len() == 0 || size < 0 || shardSize <= 0 || shaList.Len() != RS_TOTAL_SHARDS {
+		return .Err(S3Error.Internal("incomplete object metadata"))
+	}
+	let cm: Map[String, String] = [:]
+	if let .Some(cmObj) = root.GetObj("customMeta") {
+		for k, v in cmObj {
+			if let .Some(s) = v.AsStr() {
+				cm.Set(k, s)
+			}
+		}
+	}
+	.Ok(ObjectMeta{
+		bucket: bucket
+		key: key
+		size: size
+		shardSize: shardSize
+		etag: etag
+		contentType: contentType
+		lastModifiedUnix: lastModUnix
+		lastModifiedIso: lastModIso
+		shardSha256: shaList
+		customMeta: cm
+		retainUntilUnix: retainUntil
+		lockMode: lockMode
+		crc32c: crc32c
+	})
+}
+
+fun AtomicWriteBytes(targetPath: String, data: Slice[U8]) -> Unit ! S3Error {
+	let parent = path.Path.New(targetPath).Dir().AsString()
+	if parent.Len() > 0 && parent != "." {
+		match fs.EnsureDir(parent) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(S3Error.Internal("mkdir failed: " + e.ToString()))
+		}
+	}
+	let tmpPath = targetPath + ".tmp." + uuid.NewV7().ToString()
+	match fs.WriteBytes(tmpPath, data) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(S3Error.Internal("temp write failed: " + e.ToString()))
+	}
+	match fs.Rename(tmpPath, targetPath) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => {
+			_ = fs.Remove(tmpPath)
+			.Err(S3Error.Internal("atomic rename failed: " + e.ToString()))
+		}
+	}
+}
+
+fun AtomicWriteText(targetPath: String, text: String) -> Unit ! S3Error {
+	AtomicWriteBytes(targetPath, text.Bytes())
+}
+
+fun SortStringList(xs: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(xs.Len())
+	out.AppendAll(xs)
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j = i
+		for j > 0 && out[j - 1] > cur {
+			out[j] = out[j - 1]
+			j -= 1
+		}
+		out[j] = cur
+		i += 1
+	}
+	out
+}
+
+struct StoreIndex {
+	buckets: Map[String, BucketMeta]
+	objects: Map[String, Map[String, ObjectMeta]]
+}
+
+/// Thread-safe `k=4, m=2` Reed-Solomon erasure-coded object store over 6 disk directories (`d0..d5`).
+pub struct ErasureStore {
+	dataDir: String
+	diskDirs: List[String]
+	encoder: erasure.RsEncoder
+	index: sync.RwLock[StoreIndex]
+}
+
+def ErasureStore {
+	/// Opens (or initializes) a 6-disk `d0..d5` `k=4, m=2` Reed-Solomon `ErasureStore` at `dataDir`.
+	pub fun Open(dataDir: String) -> ErasureStore ! S3Error {
+		if dataDir.Len() == 0 {
+			return .Err(S3Error.BadRequest("InvalidArgument", "dataDir must not be empty"))
+		}
+		match fs.EnsureDir(dataDir) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(S3Error.Internal("failed to create dataDir: " + e.ToString()))
+		}
+		let diskDirs = List[String].WithCapacity(RS_TOTAL_SHARDS)
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			let dir = path.Path.New(dataDir).Join("d" + d.ToString()).AsString()
+			match fs.EnsureDir(dir) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(S3Error.Internal("failed to create disk dir " + dir + ": " + e.ToString()))
+			}
+			diskDirs.Push(dir)
+			d += 1
+		}
+		let enc = match erasure.RsEncoder.New(RS_DATA_SHARDS, RS_PARITY_SHARDS) {
+			.Ok(e) => e
+			.Err(e) => return .Err(S3Error.Internal("RS encoder init failed: " + e.ToString()))
+		}
+		let store = ErasureStore{
+			dataDir: dataDir
+			diskDirs: diskDirs
+			encoder: enc
+			index: sync.RwLock[StoreIndex].New(StoreIndex{ buckets: [:]; objects: [:] })
+		}
+		try store.ReloadIndexFromDisk()
+		.Ok(store)
+	}
+
+	/// Returns the root data directory path.
+	pub fun DataDir(self) -> String {
+		self.dataDir
+	}
+
+	/// Returns the on-disk path for shard `diskIdx` (`0..5`) of `(bucket, key)`.
+	pub fun ShardPath(self, diskIdx: I64, bucket: String, key: String) -> String {
+		path.Path.New(self.diskDirs[diskIdx]).Join(bucket).Join(key + ".shard").AsString()
+	}
+
+	/// Returns the on-disk metadata path on disk `diskIdx` (`0..5`) for `(bucket, key)`.
+	pub fun MetaPath(self, diskIdx: I64, bucket: String, key: String) -> String {
+		path.Path.New(self.diskDirs[diskIdx]).Join(bucket).Join(key + ".meta.json").AsString()
+	}
+
+	fun BucketDir(self, diskIdx: I64, bucket: String) -> String {
+		path.Path.New(self.diskDirs[diskIdx]).Join(bucket).AsString()
+	}
+
+	fun ScanBucketMetaDir(self, diskIdx: I64, bucket: String, relPrefix: String, out: Map[String, ObjectMeta]) {
+		let dir = if relPrefix.Len() == 0 {
+			self.BucketDir(diskIdx, bucket)
+		} else {
+			path.Path.New(self.BucketDir(diskIdx, bucket)).Join(relPrefix).AsString()
+		}
+		let entries = match fs.ListEntries(dir) {
+			.Ok(xs) => xs
+			.Err(_) => return
+		}
+		for name in entries {
+			let fullRel = if relPrefix.Len() == 0 {
+				name
+			} else {
+				relPrefix + "/" + name
+			}
+			let fullPath = path.Path.New(dir).Join(name).AsString()
+			if fs.IsDir(fullPath) {
+				self.ScanBucketMetaDir(diskIdx, bucket, fullRel, out)
+			} else if name.EndsWith(".meta.json") {
+				if let .Ok(raw) = fs.ReadText(fullPath) {
+					if let .Ok(meta) = DecodeObjectMetaJson(raw) {
+						if !out.Has(meta.key) {
+							out.Set(meta.key, meta)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// Rebuilds the in-memory bucket and object index by scanning `d0..d5` (tolerating missing disks).
+	pub fun ReloadIndexFromDisk(self) -> Unit ! S3Error {
+		let buckets: Map[String, BucketMeta] = [:]
+		let objects: Map[String, Map[String, ObjectMeta]] = [:]
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			if let .Ok(entries) = fs.ListEntries(self.diskDirs[d]) {
+				for name in entries {
+					let fullPath = path.Path.New(self.diskDirs[d]).Join(name).AsString()
+					if fs.IsDir(fullPath) && ValidateBucketName(name).IsOk() {
+						if !buckets.Has(name) {
+							let now = time.SystemTime.Now().UnixSeconds()
+							buckets.Set(
+								name,
+								BucketMeta{ name: name; createdAtUnix: now; createdAtIso: FormatIso8601Utc(now) },
+							)
+							let objMap: Map[String, ObjectMeta] = [:]
+							objects.Set(name, objMap)
+						}
+						if let .Some(objMap) = objects.Get(name) {
+							self.ScanBucketMetaDir(d, name, "", objMap)
+							objects.Set(name, objMap)
+						}
+					}
+				}
+			}
+			d += 1
+		}
+		var guard = self.index.Write()
+		guard.Get().buckets = buckets
+		guard.Get().objects = objects
+		guard.Unlock()
+		.Ok(.())
+	}
+
+	/// Checks live accessibility of all 6 erasure disks `d0..d5`.
+	pub fun DiskHealth(self) -> List[DiskStatus] {
+		let out = List[DiskStatus].WithCapacity(RS_TOTAL_SHARDS)
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			let dir = self.diskDirs[d]
+			let online = match fs.Stat(dir) {
+				.Ok(m) => m.isDir
+				.Err(_) => false
+			}
+			out.Push(DiskStatus{ diskId: "d" + d.ToString(); path: dir; online: online })
+			d += 1
+		}
+		out
+	}
+
+	/// Returns the number of online disks out of 6.
+	pub fun HealthyDiskCount(self) -> I64 {
+		var ok: I64 = 0
+		for st in self.DiskHealth() {
+			if st.online {
+				ok += 1
+			}
+		}
+		ok
+	}
+
+	// --- Bucket Operations ---
+
+	/// Creates a new bucket across `d0..d5`.
+	pub fun CreateBucket(self, bucket: String) -> Unit ! S3Error {
+		try ValidateBucketName(bucket)
+		var guard = self.index.Write()
+		let st = guard.Get()
+		if st.buckets.Has(bucket) {
+			guard.Unlock()
+			return .Err(S3Error.Conflict("BucketAlreadyOwnedByYou", "bucket already exists: " + bucket))
+		}
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			match fs.EnsureDir(self.BucketDir(d, bucket)) {
+				.Ok(_) => {}
+				.Err(e) => {
+					guard.Unlock()
+					return .Err(S3Error.Internal("failed to create bucket dir: " + e.ToString()))
+				}
+			}
+			d += 1
+		}
+		let now = time.SystemTime.Now().UnixSeconds()
+		st.buckets.Set(bucket, BucketMeta{
+			name: bucket
+			createdAtUnix: now
+			createdAtIso: FormatIso8601Utc(now)
+		})
+		let objMap: Map[String, ObjectMeta] = [:]
+		st.objects.Set(bucket, objMap)
+		guard.Unlock()
+		.Ok(.())
+	}
+
+	/// Checks whether `bucket` exists.
+	pub fun HeadBucket(self, bucket: String) -> BucketMeta ! S3Error {
+		try ValidateBucketName(bucket)
+		var guard = self.index.Read()
+		let found = guard.Get().buckets.Get(bucket)
+		guard.Unlock()
+		match found {
+			.Some(b) => .Ok(b)
+			.None => .Err(S3Error.NoSuchBucket(bucket))
+		}
+	}
+
+	/// Lists all buckets sorted alphabetically.
+	pub fun ListBuckets(self) -> List[BucketMeta] {
+		var guard = self.index.Read()
+		let names = SortStringList(guard.Get().buckets.Keys())
+		let out = List[BucketMeta].WithCapacity(names.Len())
+		for n in names {
+			if let .Some(b) = guard.Get().buckets.Get(n) {
+				out.Push(b)
+			}
+		}
+		guard.Unlock()
+		out
+	}
+
+	/// Deletes an empty bucket across `d0..d5`; returns `409 BucketNotEmpty` if any objects remain.
+	pub fun DeleteBucket(self, bucket: String) -> Unit ! S3Error {
+		try ValidateBucketName(bucket)
+		var guard = self.index.Write()
+		let st = guard.Get()
+		if !st.buckets.Has(bucket) {
+			guard.Unlock()
+			return .Err(S3Error.NoSuchBucket(bucket))
+		}
+		if let .Some(objs) = st.objects.Get(bucket) {
+			if objs.Len() > 0 {
+				guard.Unlock()
+				return .Err(S3Error.Conflict("BucketNotEmpty", "The bucket you tried to delete is not empty"))
+			}
+		}
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			_ = fs.RemoveAll(self.BucketDir(d, bucket))
+			d += 1
+		}
+		_ = st.buckets.Delete(bucket)
+		_ = st.objects.Delete(bucket)
+		guard.Unlock()
+		.Ok(.())
+	}
+
+	/// Lists objects in `bucket` using S3 `ListObjectsV2` semantics (`prefix`, `delimiter`, `continuationToken`, `maxKeys`).
+	pub fun ListObjectsV2(
+		self,
+		bucket: String,
+		prefix: String,
+		delimiter: String,
+		continuationToken: String,
+		maxKeysRaw: I64,
+	) -> ListObjectsResult ! S3Error {
+		try ValidateBucketName(bucket)
+		let maxKeys = if maxKeysRaw <= 0 {
+			MAX_LIST_KEYS
+		} else if maxKeysRaw > MAX_LIST_KEYS {
+			MAX_LIST_KEYS
+		} else {
+			maxKeysRaw
+		}
+
+		var guard = self.index.Read()
+		let st = guard.Get()
+		if !st.buckets.Has(bucket) {
+			guard.Unlock()
+			return .Err(S3Error.NoSuchBucket(bucket))
+		}
+		let objMap = match st.objects.Get(bucket) {
+			.Some(m) => m
+			.None => {
+				guard.Unlock()
+				return .Ok(ListObjectsResult{
+					bucket: bucket
+					prefix: prefix
+					delimiter: delimiter
+					maxKeys: maxKeys
+					isTruncated: false
+					nextContinuationToken: ""
+					contents: []
+					commonPrefixes: []
+				})
+			}
+		}
+		let sortedKeys = SortStringList(objMap.Keys())
+		let contents: List[ObjectMeta] = []
+		let commonPrefixes: List[String] = []
+		let seenPrefixes: Map[String, Bool] = [:]
+		var isTruncated = false
+		var nextToken = ""
+		var returnedCount: I64 = 0
+
+		for k in sortedKeys {
+			if prefix.Len() > 0 && !k.StartsWith(prefix) {
+				continue
+			}
+			if continuationToken.Len() > 0 && k <= continuationToken {
+				continue
+			}
+			if delimiter.Len() > 0 {
+				let rest = k.Slice(prefix.Len(), k.Len())
+				let delimIdx = FindSubstringIndex(rest, delimiter)
+				if delimIdx >= 0 {
+					let cp = prefix + rest.Slice(0, delimIdx + delimiter.Len())
+					if !seenPrefixes.Has(cp) {
+						if returnedCount >= maxKeys {
+							isTruncated = true
+							break
+						}
+						seenPrefixes.Set(cp, true)
+						commonPrefixes.Push(cp)
+						returnedCount += 1
+						nextToken = k
+					}
+					continue
+				}
+			}
+			if returnedCount >= maxKeys {
+				isTruncated = true
+				break
+			}
+			if let .Some(meta) = objMap.Get(k) {
+				contents.Push(meta)
+				returnedCount += 1
+				nextToken = k
+			}
+		}
+		guard.Unlock()
+
+		.Ok(ListObjectsResult{
+			bucket: bucket
+			prefix: prefix
+			delimiter: delimiter
+			maxKeys: maxKeys
+			isTruncated: isTruncated
+			nextContinuationToken: if isTruncated { nextToken } else { "" }
+			contents: contents
+			commonPrefixes: commonPrefixes
+		})
+	}
+
+	// --- Object Operations (k=4, m=2 RS + Bit-Rot Detection & Self-Healing) ---
+
+	/// Encodes `data` into 4 data + 2 parity Reed-Solomon shards, computes per-shard SHA-256 digests,
+	/// and atomically writes all 6 shards & metadata copies to `d0..d5`.
+	pub fun PutObject(
+		self,
+		bucket: String,
+		key: String,
+		data: List[U8],
+		opts: PutObjectOptions,
+	) -> ObjectMeta ! S3Error {
+		try ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		if data.Len() > MAX_OBJECT_BYTES {
+			return .Err(S3Error.BadRequest("EntityTooLarge", "object exceeds max size limit"))
+		}
+		_ = try self.HeadBucket(bucket)
+
+		let size = data.Len()
+		let shardSize = if size == 0 {
+			1
+		} else {
+			(size + RS_DATA_SHARDS - 1) / RS_DATA_SHARDS
+		}
+
+		// Allocate 6 equal-size shards (4 data + 2 parity) and encode parity via Reed-Solomon.
+		let shardLists = List[List[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			let buf = List[U8].WithCapacity(shardSize)
+			var j: I64 = 0
+			for j < shardSize {
+				let srcIdx = s * shardSize + j
+				if s < RS_DATA_SHARDS && srcIdx < size {
+					buf.Push(data[srcIdx])
+				} else {
+					buf.Push(0u8)
+				}
+				j += 1
+			}
+			shardLists.Push(buf)
+			s += 1
+		}
+		let shardSlices = List[Slice[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		s = 0
+		for s < RS_TOTAL_SHARDS {
+			shardSlices.Push(shardLists[s].AsSlice())
+			s += 1
+		}
+		match self.encoder.Encode(shardSlices.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(S3Error.Internal("RS encode failed: " + e.ToString()))
+		}
+
+		let shardHashes = List[String].WithCapacity(RS_TOTAL_SHARDS)
+		s = 0
+		for s < RS_TOTAL_SHARDS {
+			shardHashes.Push(hash.Sha256Hex(shardLists[s].AsSlice()))
+			s += 1
+		}
+
+		let ct = if opts.contentType.Len() > 0 {
+			opts.contentType
+		} else {
+			let headLen = if size > 512 { 512 } else { size }
+			let detected = magic_mime.DetectFileType(data.AsSlice()[0..headLen]).MimeType()
+			if detected.Len() > 0 {
+				detected
+			} else {
+				"application/octet-stream"
+			}
+		}
+		let etag = if opts.etagOverride.Len() > 0 {
+			opts.etagOverride
+		} else {
+			"\"" + hash.Sha256Hex(data.AsSlice()) + "\""
+		}
+		let now = time.SystemTime.Now().UnixSeconds()
+		let meta = ObjectMeta{
+			bucket: bucket
+			key: key
+			size: size
+			shardSize: shardSize
+			etag: etag
+			contentType: ct
+			lastModifiedUnix: now
+			lastModifiedIso: FormatIso8601Utc(now)
+			shardSha256: shardHashes
+			customMeta: opts.customMeta
+			retainUntilUnix: opts.retainUntilUnix
+			lockMode: opts.lockMode
+			crc32c: storage_kit.Crc32c(data.AsSlice())
+		}
+		let metaJson = EncodeObjectMetaJson(meta)
+
+		// Atomically persist all 6 shards + 6 metadata copies to d0..d5.
+		var writtenDisks: I64 = 0
+		s = 0
+		for s < RS_TOTAL_SHARDS {
+			let shardOk = AtomicWriteBytes(self.ShardPath(s, bucket, key), shardLists[s].AsSlice()).IsOk()
+			let metaOk = AtomicWriteText(self.MetaPath(s, bucket, key), metaJson).IsOk()
+			if shardOk && metaOk {
+				writtenDisks += 1
+			}
+			s += 1
+		}
+		if writtenDisks < RS_DATA_SHARDS {
+			return .Err(S3Error.Internal("failed to persist quorum (>=4) erasure shards"))
+		}
+
+		var guard = self.index.Write()
+		let st = guard.Get()
+		match st.objects.Get(bucket) {
+			.Some(objMap) => {
+				objMap.Set(key, meta)
+				st.objects.Set(bucket, objMap)
+			}
+			.None => {
+				let objMap: Map[String, ObjectMeta] = [:]
+				objMap.Set(key, meta)
+				st.objects.Set(bucket, objMap)
+			}
+		}
+		guard.Unlock()
+		.Ok(meta)
+	}
+
+	fun LoadMetaFromAnyDisk(self, bucket: String, key: String) -> ObjectMeta ! S3Error {
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			if let .Ok(raw) = fs.ReadText(self.MetaPath(d, bucket, key)) {
+				if let .Ok(meta) = DecodeObjectMetaJson(raw) {
+					return .Ok(meta)
+				}
+			}
+			d += 1
+		}
+		.Err(S3Error.NoSuchKey(bucket, key))
+	}
+
+	/// Returns object metadata without reading shard payloads.
+	pub fun HeadObject(self, bucket: String, key: String) -> ObjectMeta ! S3Error {
+		try ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		_ = try self.HeadBucket(bucket)
+		var guard = self.index.Read()
+		let cached: ?ObjectMeta = match guard.Get().objects.Get(bucket) {
+			.Some(m) => m.Get(key)
+			.None => .None
+		}
+		guard.Unlock()
+		match cached {
+			.Some(meta) => .Ok(meta)
+			.None => self.LoadMetaFromAnyDisk(bucket, key)
+		}
+	}
+
+	/// Reads `(bucket, key)` from `d0..d5`, verifying every shard's SHA-256 against bit-rot.
+	/// Automatically reconstructs up to 2 missing/corrupt shards via Reed-Solomon; when `autoHeal`
+	/// is `true`, atomically rewrites repaired shards and metadata back to disk.
+	pub fun GetObject(self, bucket: String, key: String, autoHeal: Bool) -> ObjectReadResult ! S3Error {
+		try ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		_ = try self.HeadBucket(bucket)
+		let meta = try self.LoadMetaFromAnyDisk(bucket, key)
+
+		let shardSize = meta.shardSize
+		let shardLists = List[List[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		let present = List[Bool].WithCapacity(RS_TOTAL_SHARDS)
+		var healthyCount: I64 = 0
+
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			let sp = self.ShardPath(s, bucket, key)
+			var isGood = false
+			var buf = List[U8].WithCapacity(shardSize)
+			if let .Ok(raw) = fs.ReadBytes(sp) {
+				if raw.Len() == shardSize && hash.Sha256Hex(raw.AsSlice()) == meta.shardSha256[s] {
+					buf = raw
+					isGood = true
+					healthyCount += 1
+				}
+			}
+			if !isGood {
+				buf = List[U8].WithCapacity(shardSize)
+				var j: I64 = 0
+				for j < shardSize {
+					buf.Push(0u8)
+					j += 1
+				}
+			}
+			shardLists.Push(buf)
+			present.Push(isGood)
+			s += 1
+		}
+
+		if healthyCount < RS_DATA_SHARDS {
+			let lost = RS_TOTAL_SHARDS - healthyCount
+			return .Err(S3Error.Internal("unrecoverable erasure object " + bucket + "/" + key + ": " + lost.ToString() +
+				" shards missing or bit-rotted (max tolerable = 2)"))
+		}
+
+		var reconstructed = false
+		var healedShards: I64 = 0
+		if healthyCount < RS_TOTAL_SHARDS {
+			let shardSlices = List[Slice[U8]].WithCapacity(RS_TOTAL_SHARDS)
+			s = 0
+			for s < RS_TOTAL_SHARDS {
+				shardSlices.Push(shardLists[s].AsSlice())
+				s += 1
+			}
+			match self.encoder.Reconstruct(shardSlices.AsSlice(), present.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(S3Error.Internal("RS reconstruct failed: " + e.ToString()))
+			}
+			// Verify every reconstructed shard matches its recorded SHA-256 digest!
+			s = 0
+			for s < RS_TOTAL_SHARDS {
+				if hash.Sha256Hex(shardLists[s].AsSlice()) != meta.shardSha256[s] {
+					return .Err(S3Error.Internal("post-reconstruction SHA-256 mismatch on shard d" + s.ToString()))
+				}
+				s += 1
+			}
+			reconstructed = true
+
+			if autoHeal {
+				let metaJson = EncodeObjectMetaJson(meta)
+				s = 0
+				for s < RS_TOTAL_SHARDS {
+					if !present[s] {
+						if AtomicWriteBytes(self.ShardPath(s, bucket, key), shardLists[s].AsSlice()).IsOk() {
+							_ = AtomicWriteText(self.MetaPath(s, bucket, key), metaJson)
+							healedShards += 1
+						}
+					}
+					s += 1
+				}
+			}
+		}
+
+		// Reassemble exact `meta.size` bytes from data shards d0..d3.
+		let out = List[U8].WithCapacity(meta.size)
+		var remaining = meta.size
+		s = 0
+		for s < RS_DATA_SHARDS && remaining > 0 {
+			let take = if remaining < shardSize {
+				remaining
+			} else {
+				shardSize
+			}
+			out.AppendSlice(shardLists[s].AsSlice()[0..take])
+			remaining -= take
+			s += 1
+		}
+
+		.Ok(ObjectReadResult{
+			meta: meta
+			data: out
+			reconstructed: reconstructed
+			healedShards: healedShards
+		})
+	}
+
+	/// Explicitly checks and heals all 6 shards and metadata files of `(bucket, key)`.
+	pub fun HealObject(self, bucket: String, key: String) -> HealReport ! S3Error {
+		var rep = HealReport{ scannedObjects: 1 }
+		match self.GetObject(bucket, key, true) {
+			.Ok(res) => {
+				// Also heal any missing metadata files even when all 6 shards were intact.
+				let metaJson = EncodeObjectMetaJson(res.meta)
+				var s: I64 = 0
+				for s < RS_TOTAL_SHARDS {
+					let mp = self.MetaPath(s, bucket, key)
+					if !fs.Exists(mp) {
+						_ = AtomicWriteText(mp, metaJson)
+					}
+					s += 1
+				}
+				if res.healedShards > 0 {
+					rep.healedObjects = 1
+					rep.healedShards = res.healedShards
+				} else {
+					rep.healthyObjects = 1
+				}
+				.Ok(rep)
+			}
+			.Err(e) => {
+				rep.unrecoverableObjects = 1
+				.Err(e)
+			}
+		}
+	}
+
+	/// Scans and heals every object in `bucket`, returning an aggregate `HealReport`.
+	pub fun HealBucket(self, bucket: String) -> HealReport ! S3Error {
+		try ValidateBucketName(bucket)
+		_ = try self.HeadBucket(bucket)
+		var guard = self.index.Read()
+		let keys: List[String] = match guard.Get().objects.Get(bucket) {
+			.Some(m) => SortStringList(m.Keys())
+			.None => List[String].New()
+		}
+		guard.Unlock()
+
+		var total = HealReport{}
+		for k in keys {
+			total.scannedObjects += 1
+			match self.HealObject(bucket, k) {
+				.Ok(r) => {
+					total.healthyObjects += r.healthyObjects
+					total.healedObjects += r.healedObjects
+					total.healedShards += r.healedShards
+				}
+				.Err(_) => {
+					total.unrecoverableObjects += 1
+				}
+			}
+		}
+		.Ok(total)
+	}
+
+	/// Deletes `(bucket, key)` across `d0..d5`, strictly enforcing WORM Object Lock (`403 AccessDenied`).
+	pub fun DeleteObject(self, bucket: String, key: String, nowUnix: I64) -> Unit ! S3Error {
+		try ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		_ = try self.HeadBucket(bucket)
+
+		match self.HeadObject(bucket, key) {
+			.Ok(meta) => {
+				if meta.retainUntilUnix > nowUnix {
+					return .Err(S3Error.AccessDenied("object is WORM-locked (" + meta.lockMode + ") until " + FormatIso8601Utc(meta.retainUntilUnix)))
+				}
+			}
+			.Err(e) => {
+				if e.code == "NoSuchKey" {
+					// S3 DeleteObject is idempotent for non-existent keys.
+					return .Ok(.())
+				}
+				return .Err(e)
+			}
+		}
+
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			_ = fs.Remove(self.ShardPath(d, bucket, key))
+			_ = fs.Remove(self.MetaPath(d, bucket, key))
+			d += 1
+		}
+		var guard = self.index.Write()
+		if let .Some(objMap) = guard.Get().objects.Get(bucket) {
+			_ = objMap.Delete(key)
+			guard.Get().objects.Set(bucket, objMap)
+		}
+		guard.Unlock()
+		.Ok(.())
+	}
+
+	/// Returns total object count and total logical bytes across all buckets.
+	pub fun StorageSummary(self) -> struct(I64, I64, I64) {
+		var guard = self.index.Read()
+		let st = guard.Get()
+		let bucketCount = st.buckets.Len()
+		var objCount: I64 = 0
+		var totalBytes: I64 = 0
+		for _, objMap in st.objects {
+			objCount += objMap.Len()
+			for _, meta in objMap {
+				totalBytes += meta.size
+			}
+		}
+		guard.Unlock()
+		.(bucketCount, objCount, totalBytes)
+	}
+}
+
+fun FindSubstringIndex(haystack: String, needle: String) -> I64 {
+	let hn = haystack.Len()
+	let nn = needle.Len()
+	if nn == 0 {
+		return 0
+	}
+	if nn > hn {
+		return -1
+	}
+	var i: I64 = 0
+	for i <= hn - nn {
+		var j: I64 = 0
+		var matched = true
+		for j < nn {
+			if haystack.ByteAt(i + j) != needle.ByteAt(j) {
+				matched = false
+				break
+			}
+			j += 1
+		}
+		if matched {
+			return i
+		}
+		i += 1
+	}
+	-1
+}

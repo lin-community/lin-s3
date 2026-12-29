@@ -650,6 +650,13 @@ def ErasureStore {
 			return .Err(S3Error.BadRequest("EntityTooLarge", "object exceeds max size limit"))
 		}
 		_ = try self.HeadBucket(bucket)
+		let now = time.SystemTime.Now().UnixSeconds()
+		// Enforce WORM Object Lock immutability on overwrite (covers both direct PUT and Multipart Complete).
+		if let .Ok(existing) = self.HeadObject(bucket, key) {
+			if existing.retainUntilUnix > now {
+				return .Err(S3Error.AccessDenied("object is protected by WORM Object Lock retention until " + FormatIso8601Utc(existing.retainUntilUnix)))
+			}
+		}
 
 		let size = data.Len()
 		let shardSize = if size == 0 {
@@ -710,7 +717,6 @@ def ErasureStore {
 		} else {
 			"\"" + hash.Sha256Hex(data.AsSlice()) + "\""
 		}
-		let now = time.SystemTime.Now().UnixSeconds()
 		let meta = ObjectMeta{
 			bucket: bucket
 			key: key

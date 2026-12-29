@@ -33,7 +33,20 @@ fun ParseFormUrlEncoded(body: String) -> Map[String, String] {
 }
 
 fun ConsoleHtmlResponse(status: I64, title: String, bodyNode: loom_ui.VNode) -> http.Response {
-	let nonce = RandomHex(16) ?? "fallbacknonce000000000000000000"
+	let nonce = match RandomHex(16) {
+		.Ok(n) => n
+		.Err(_) => {
+			let errHdrs: Map[String, String] = [:]
+			errHdrs.Set("Content-Type", "text/plain; charset=utf-8")
+			errHdrs.Set("Cache-Control", "no-store")
+			return http.Response{
+				status: 500
+				statusText: "Internal Server Error"
+				headers: errHdrs
+				body: "CSPRNG unavailable"
+			}
+		}
+	}
 	let themeCss = loom_ui.GenerateDualThemeCss() + "\n" + loom_ui.GenerateBaseStylesCss() +
 		"\nbody{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;}" +
 		".console-wrap{max-width:1100px;margin:0 auto;}.console-nav{display:flex;gap:12px;margin-bottom:20px;align-items:center;}" +

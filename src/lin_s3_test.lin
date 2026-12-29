@@ -265,6 +265,12 @@ fun TestIamProdFailClosedTotpAndConsoleCsrf(t: ^testing.Test) {
 	t.Assert(setCookie.Contains("HttpOnly"))
 	t.Assert(setCookie.Contains("SameSite=Strict"))
 
+	// Replaying the exact same TOTP code within the same 30s/±1 step window MUST be rejected!
+	let replayLogin = srv.HandleRequest(http.Request
+		.New("POST", "/_console/login")
+		.WithBody("username=ROOTKEY123&password=SuperSecretPassword123!&totp=" + code))
+	t.Equal(replayLogin.status, 401)
+
 	// Extract session cookie and load /_console -> 200 with CSP nonce header!
 	let semiParts = SplitByChar(setCookie, b';')
 	let cookiePair = semiParts[0]
@@ -288,6 +294,29 @@ fun TestIamProdFailClosedTotpAndConsoleCsrf(t: ^testing.Test) {
 		body: "bucket=evil&csrf=wrong"
 	})
 	t.Equal(badCsrf.status, 403)
+
+	// Next TOTP time step succeeds once, then its replay is also rejected; expired sessions are pruned.
+	let nextStepUnix = now + 30
+	let nextCode = match auth_extra.TotpAt(secretBytes.AsSlice(), nextStepUnix, 30, 6, .Sha1) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	t.Assert(srv.iam
+		.AuthenticateConsole("ROOTKEY123", "SuperSecretPassword123!", nextCode, nextStepUnix)
+		.IsOk())
+	match srv.iam.AuthenticateConsole("ROOTKEY123", "SuperSecretPassword123!", nextCode, nextStepUnix) {
+		.Ok(_) => t.Fail("replayed next-step TOTP code must be rejected")
+		.Err(e) => t.Equal(e.status, 403)
+	}
+	let laterUnix = nextStepUnix + 4000
+	let laterCode = match auth_extra.TotpAt(secretBytes.AsSlice(), laterUnix, 30, 6, .Sha1) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	t.Assert(srv.iam
+		.AuthenticateConsole("ROOTKEY123", "SuperSecretPassword123!", laterCode, laterUnix)
+		.IsOk())
+	t.Equal(srv.iam.ActiveSessionCount(), 1)
 }
 
 @Test
@@ -341,7 +370,7 @@ fun TestS3ApiEndToEndCrudRangeWormMultipartAndMetrics(t: ^testing.Test) {
 	inmReq.headers.Set("If-None-Match", etag)
 	t.Equal(srv.HandleRequest(inmReq).status, 304)
 
-	// 4. Object Lock WORM: DeleteObject returns 403 AccessDenied
+	// 4. Object Lock WORM: DeleteObject, direct PUT overwrite, and Multipart Complete overwrite MUST all return 403!
 	let wormPut = SignedReq("PUT", "/app-data/locked.bin", "", "immutable-record", ak, sk, now)
 	wormPut.headers.Set("x-amz-object-lock-mode", "COMPLIANCE")
 	wormPut.headers.Set("x-amz-object-lock-retain-until-date", FormatIso8601Utc(now + 3600))
@@ -349,6 +378,27 @@ fun TestS3ApiEndToEndCrudRangeWormMultipartAndMetrics(t: ^testing.Test) {
 	let wormDel = srv.HandleRequest(SignedReq("DELETE", "/app-data/locked.bin", "", "", ak, sk, now))
 	t.Equal(wormDel.status, 403)
 	t.Assert(wormDel.body.Contains("AccessDenied"))
+
+	// Direct PUT overwrite against WORM-locked key MUST fail with 403 and preserve original bytes!
+	let wormOverwrite = srv.HandleRequest(SignedReq("PUT", "/app-data/locked.bin", "", "tampered-data", ak, sk, now))
+	t.Equal(wormOverwrite.status, 403)
+	t.Assert(wormOverwrite.body.Contains("AccessDenied"))
+
+	// CompleteMultipartUpload overwrite against WORM-locked key MUST also fail with 403!
+	let wInit = srv.HandleRequest(SignedReq("POST", "/app-data/locked.bin", "uploads=", "", ak, sk, now))
+	t.Equal(wInit.status, 200)
+	let wuStart = FindSubstringIndex(wInit.body, "<UploadId>") + 10
+	let wuEnd = FindSubstringIndex(wInit.body, "</UploadId>")
+	let wUploadId = wInit.body.Slice(wuStart, wuEnd)
+	let wp1 = srv.HandleRequest(SignedReq("PUT", "/app-data/locked.bin", "partNumber=1&uploadId=" + wUploadId, "tampered-mp", ak, sk, now))
+	t.Equal(wp1.status, 200)
+	let we1 = LookupHeaderCI(wp1.headers, "etag") ?? ""
+	let wCompXml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>" + we1 +
+		"</ETag></Part></CompleteMultipartUpload>"
+	let wComp = srv.HandleRequest(SignedReq("POST", "/app-data/locked.bin", "uploadId=" + wUploadId, wCompXml, ak, sk, now))
+	t.Equal(wComp.status, 403)
+	t.Assert(wComp.body.Contains("AccessDenied"))
+	t.Equal(srv.HandleRequest(SignedReq("GET", "/app-data/locked.bin", "", "", ak, sk, now)).body, "immutable-record")
 
 	// 5. XML escaping in ListObjectsV2 (special chars in key)
 	t.Equal(srv.HandleRequest(SignedReq("PUT", "/app-data/a&b<c>.txt", "", "x", ak, sk, now)).status, 200)

@@ -16,6 +16,7 @@ import storage_kit
 const MAX_AUDIT_RING: I64 = 1000
 const MAX_WAL_RECORD_BYTES: I64 = 65536
 const CONSOLE_SESSION_TTL_SEC: I64 = 3600
+pub const MAX_CONSOLE_SESSIONS: I64 = 1024
 
 /// Access key role governing permitted S3 operations.
 pub enum IamRole {
@@ -116,6 +117,7 @@ struct IamState {
 	rootPasswordPhc: String
 	totpSecret: List[U8]
 	totpEnabled: Bool
+	lastTotpStep: I64
 	keys: Map[String, AccessKeyRecord]
 	bucketVisibility: Map[String, BucketVisibility]
 	sessions: Map[String, ConsoleSession]
@@ -212,6 +214,7 @@ def IamManager {
 			rootPasswordPhc: phc
 			totpSecret: totpBytes
 			totpEnabled: totpEnabled
+			lastTotpStep: -1
 			keys: keys
 			bucketVisibility: [:]
 			sessions: [:]
@@ -426,10 +429,32 @@ def IamManager {
 			return .Err(S3Error.AccessDenied("invalid username or password"))
 		}
 		if totpEnabled {
-			let codeOk = auth_extra.VerifyTotpAt(totpSecret.AsSlice(), totpCode.Trim(), nowUnix, 1, 30, 6, .Sha1)
-			if !codeOk {
+			let trimmedCode = totpCode.Trim()
+			let baseStep = nowUnix / 30
+			var matchedStep: I64 = -1
+			var delta: I64 = -1
+			for delta <= 1 {
+				let step = baseStep + delta
+				if step >= 0 &&
+						auth_extra.VerifyTotpAt(totpSecret.AsSlice(), trimmedCode, step * 30, 0, 30, 6, .Sha1) {
+					matchedStep = step
+					break
+				}
+				delta += 1
+			}
+			if matchedStep < 0 {
 				self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "invalid TOTP")
 				return .Err(S3Error.AccessDenied("invalid TOTP code"))
+			}
+			var twg = self.state.Write()
+			let replayed = matchedStep <= twg.Get().lastTotpStep
+			if !replayed {
+				twg.Get().lastTotpStep = matchedStep
+			}
+			twg.Unlock()
+			if replayed {
+				self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "replayed TOTP")
+				return .Err(S3Error.AccessDenied("TOTP code already used"))
 			}
 		}
 
@@ -442,10 +467,42 @@ def IamManager {
 			expiresAtUnix: nowUnix + CONSOLE_SESSION_TTL_SEC
 		}
 		var wg = self.state.Write()
+		// Prune expired console sessions and enforce MAX_CONSOLE_SESSIONS cap.
+		let expiredIds: List[String] = []
+		for k, s in wg.Get().sessions {
+			if s.expiresAtUnix <= nowUnix {
+				expiredIds.Push(k)
+			}
+		}
+		for ek in expiredIds {
+			_ = wg.Get().sessions.Delete(ek)
+		}
+		for wg.Get().sessions.Len() >= MAX_CONSOLE_SESSIONS {
+			var oldestKey = ""
+			var oldestExp: I64 = 9223372036854775807
+			for k, s in wg.Get().sessions {
+				if s.expiresAtUnix < oldestExp {
+					oldestExp = s.expiresAtUnix
+					oldestKey = k
+				}
+			}
+			if oldestKey.Len() == 0 {
+				break
+			}
+			_ = wg.Get().sessions.Delete(oldestKey)
+		}
 		wg.Get().sessions.Set(sid, sess)
 		wg.Unlock()
 		self.RecordAudit(rootUser, "ConsoleLogin", "/_console/login", "ok", "")
 		.Ok(sess)
+	}
+
+	/// Returns the current number of tracked console sessions.
+	pub fun ActiveSessionCount(self) -> I64 {
+		var g = self.state.Read()
+		let n = g.Get().sessions.Len()
+		g.Unlock()
+		n
 	}
 
 	/// Validates a console session cookie ID against TTL.

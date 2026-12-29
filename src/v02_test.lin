@@ -6,7 +6,7 @@ import std.http
 import std.path
 import std.testing
 import std.time
-import storage_kit
+import storage
 import tlcp
 import tls
 
@@ -100,7 +100,7 @@ fun TestIamWalPersistenceAndTamperRejection(t: ^testing.Test) {
 	iam1b.Close()
 
 	// 2. Append a valid-CRC32C frame trying to resurrect kRevoked -> MUST fail closed!
-	let walReopen = match storage_kit.WalWriter.Open(walPath1, auth.MAX_WAL_RECORD_BYTES) {
+	let walReopen = match storage.WalWriter.Open(walPath1, auth.MAX_WAL_RECORD_BYTES) {
 		.Ok(w) => w
 		.Err(e) => {
 			t.Fail("WalWriter.Open failed: " + e.ToString())

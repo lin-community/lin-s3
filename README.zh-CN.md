@@ -48,7 +48,7 @@ lin-s3/
 - **TLS 1.3（+mTLS）与国密 SM2 双证书 TLCP 1.1 证书管理（`src/tls/tls_listener.lin`）**：
   - `S3TlsManager` 在安装阶段 fail-closed 严格校验 X.509 与 GM/T 0024 双证书 KeyUsage 分离（`tlcp.VerifyDualCertChainAt`：签名证书具备 `digitalSignature`，加密证书具备 `keyEncipherment`/`dataEncipherment`），并支持零停机热切快照。
 - **动态子 IAM AccessKey 加密 WAL 持久化（`src/auth/iam.lin`）**：
-  - 子密钥的创建、启停与吊销经 `storage_kit.WalWriter` 先落盘 `sync` 至 `<dataDir>/iam.wal`，使用 AES-256-GCM（12B 随机 nonce + `op|accessKey` AAD，临时轮密钥经 `cipher.Zeroize()` 立即清零）加密存储；零硬编码密码（`prod` 模式 fail-closed）、Argon2id + 原子防重放 TOTP、有界会话（`MAX_CONSOLE_SESSIONS = 1024`）与 CRC32C `audit.wal`。
+  - 子密钥的创建、启停与吊销经 `storage.WalWriter` 先落盘 `sync` 至 `<dataDir>/iam.wal`，使用 AES-256-GCM（12B 随机 nonce + `op|accessKey` AAD，临时轮密钥经 `cipher.Zeroize()` 立即清零）加密存储；零硬编码密码（`prod` 模式 fail-closed）、Argon2id + 原子防重放 TOTP、有界会话（`MAX_CONSOLE_SESSIONS = 1024`）与 CRC32C `audit.wal`。
 - **`k=4, m=2` Reed-Solomon 纠删码与 Bit-rot 自愈（`src/storage/erasure_store.lin`）**：将对象切分为 4 数据片 + 2 校验片原子落盘至 `d0..d5`，容忍任意 2 盘缺片或静默字节翻转并支持读取自动重建与按需自愈。
 - **AWS SigV4、预签名 URL、S3 HTTP API、WORM 与分段上传**：完整覆盖桶/对象/分段上传、`Range` 206/416、`If-None-Match` 304 与 WORM（`PUT`/`DELETE`/`Multipart` 均防覆盖），所有 XML 经 `xml.XmlWriter` 严格转义输出，并提供 `/healthz`、`/readyz`、`/metrics`。
 

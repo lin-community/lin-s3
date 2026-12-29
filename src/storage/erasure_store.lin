@@ -11,7 +11,7 @@ import std.json
 import std.path
 import std.sync
 import std.time
-import storage_kit
+import storage
 import uuid
 
 /// Number of Reed-Solomon data shards (`k = 4`).
@@ -696,7 +696,7 @@ def ErasureStore {
 			customMeta: opts.customMeta
 			retainUntilUnix: opts.retainUntilUnix
 			lockMode: opts.lockMode
-			crc32c: storage_kit.Crc32c(data.AsSlice())
+			crc32c: storage.Crc32c(data.AsSlice())
 		}
 		let metaJson = EncodeObjectMetaJson(meta)
 

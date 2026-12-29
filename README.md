@@ -48,10 +48,10 @@ lin-s3/
 - **TLS 1.3 (+ mTLS) & GM/T 0024 SM2 Dual-Certificate TLCP 1.1 Management (`src/tls/tls_listener.lin`)**:
   - `S3TlsManager` enforces fail-closed X.509 validation including GM/T 0024 dual-certificate KeyUsage separation (`tlcp.VerifyDualCertChainAt`: `digitalSignature` on signing cert; `keyEncipherment`/`dataEncipherment` on encryption cert) and zero-downtime certificate hot-swap snapshots.
 - **Durable Encrypted WAL-Persisted Sub-IAM AccessKeys (`src/auth/iam.lin`)**:
-  - Every `CreateAccessKey`, `SetAccessKeyEnabled`, and `RevokeAccessKey` mutation is fsynced to `<dataDir>/iam.wal` via `storage_kit.WalWriter` before mutating memory, encrypted at rest with AES-256-GCM (random 12-byte nonce + `op|accessKey` AAD, key zeroized immediately via `cipher.Zeroize()`).
+  - Every `CreateAccessKey`, `SetAccessKeyEnabled`, and `RevokeAccessKey` mutation is fsynced to `<dataDir>/iam.wal` via `storage.WalWriter` before mutating memory, encrypted at rest with AES-256-GCM (random 12-byte nonce + `op|accessKey` AAD, key zeroized immediately via `cipher.Zeroize()`).
   - Zero hardcoded default passwords (`prod` mode fails closed without `LIN_S3_ROOT_USER` and `LIN_S3_ROOT_PASSWORD` >= 12 chars), Argon2id password hashing, optional RFC 6238 TOTP with atomic replay protection (`lastTotpStep`), bounded console sessions (`MAX_CONSOLE_SESSIONS = 1024`), and CRC32C `audit.wal`.
 - **Reed-Solomon `k=4, m=2` Erasure Coding & Self-Healing (`src/storage/erasure_store.lin`)**:
-  - Splits objects into 4 data + 2 parity shards across `d0..d5` using `lin-community/erasure` (`GF(2^8)` SIMD Reed-Solomon) with per-shard SHA-256 digests, `storage-kit` CRC32C checksums, and atomic `temp + rename` writes.
+  - Splits objects into 4 data + 2 parity shards across `d0..d5` using `lin-community/erasure` (`GF(2^8)` SIMD Reed-Solomon) with per-shard SHA-256 digests, `storage` CRC32C checksums, and atomic `temp + rename` writes.
   - Tolerates up to 2 simultaneous faults (missing or bit-rotted shards) with transparent reconstruction and on-demand/auto self-healing (`HealObject`, `HealBucket`).
 - **AWS SigV4, Presigned URLs, S3 HTTP API, WORM & Multipart Upload (`src/auth/sigv4.lin`, `src/api/s3_api.lin`, `src/storage/multipart.lin`)**:
   - Full canonical request, `x-amz-content-sha256` / `UNSIGNED-PAYLOAD`, ±15 minute clock-skew window, `X-Amz-Expires` (`1..604800s`), constant-time signature verification.

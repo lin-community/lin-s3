@@ -1,5 +1,5 @@
 //! Multi-AccessKey IAM, Argon2id + optional TOTP console authentication, CSRF/session store,
-//! bucket visibility policies, and `storage_kit.WalWriter` append-only audit logging.
+//! bucket visibility policies, and `storage.WalWriter` append-only audit logging.
 
 import lin_s3.core as s3_core
 import argon2
@@ -12,7 +12,7 @@ import std.path
 import std.rand
 import std.sync
 import std.time
-import storage_kit
+import storage
 
 const MAX_AUDIT_RING: I64 = 1000
 pub const MAX_WAL_RECORD_BYTES: I64 = 65536
@@ -224,7 +224,7 @@ fun ReplayIamWalRecords(
 	keys: Map[String, AccessKeyRecord],
 	revokedKeys: Map[String, Bool],
 ) -> Unit ! s3_core.S3Error {
-	let rec = match storage_kit.RecoverWalFile(iamWalPath, MAX_WAL_RECORD_BYTES) {
+	let rec = match storage.RecoverWalFile(iamWalPath, MAX_WAL_RECORD_BYTES) {
 		.Ok(r) => r
 		.Err(e) => return .Err(s3_core.S3Error.Internal("iam.wal recovery failed: " + e.ToString()))
 	}
@@ -348,8 +348,8 @@ struct IamState {
 /// Thread-safe IAM, console session/CSRF, bucket policy, and WAL-backed audit/key manager.
 pub struct IamManager {
 	internal state: sync.RwLock[IamState]
-	internal auditWal: ?storage_kit.WalWriter
-	internal iamWal: ?storage_kit.WalWriter
+	internal auditWal: ?storage.WalWriter
+	internal iamWal: ?storage.WalWriter
 	internal walKeyBytes: List[U8]
 	internal walKeyMode: String
 }
@@ -436,17 +436,17 @@ def IamManager {
 		}
 		let revokedKeys: Map[String, Bool] = [:]
 
-		var walOpt: ?storage_kit.WalWriter = .None
-		var iamWalOpt: ?storage_kit.WalWriter = .None
+		var walOpt: ?storage.WalWriter = .None
+		var iamWalOpt: ?storage.WalWriter = .None
 		if dataDir.Len() > 0 {
 			_ = fs.EnsureDir(dataDir)
 			let walPath = path.Path.New(dataDir).Join("audit.wal").AsString()
-			if let .Ok(w) = storage_kit.WalWriter.Open(walPath, MAX_WAL_RECORD_BYTES) {
+			if let .Ok(w) = storage.WalWriter.Open(walPath, MAX_WAL_RECORD_BYTES) {
 				walOpt = .Some(w)
 			}
 			let iamWalPath = path.Path.New(dataDir).Join("iam.wal").AsString()
 			try ReplayIamWalRecords(iamWalPath, rootUser, walKeyBytes.AsSlice(), hasEnvWalKey, keys, revokedKeys)
-			let iw = match storage_kit.WalWriter.Open(iamWalPath, MAX_WAL_RECORD_BYTES) {
+			let iw = match storage.WalWriter.Open(iamWalPath, MAX_WAL_RECORD_BYTES) {
 				.Ok(w) => w
 				.Err(e) => {
 					if let .Some(aw) = walOpt {

@@ -2,7 +2,7 @@
 
 # lin-s3
 
-生产级 100% 纯 Lin S3 兼容对象存储系统（`v0.2.0`，对标 RustFS / MinIO），内置 `k=4, m=2` Reed-Solomon 纠删码、SHA-256 Bit-rot 自动检测与自愈、AWS SigV4 与预签名 URL、分段上传、WORM 对象锁、原生 TLS 1.3（含可选 mTLS）与国密 GM/T 0024 TLCP 1.1 终结、WAL 加密持久化 Argon2id/TOTP IAM、Prometheus 指标与 `loom-ui` Web 管理后台。
+生产级 100% 纯 Lin S3 兼容对象存储系统（`v0.3.0`），接入 `smart-http ^0.1.0` 高性能 L7 接入层（严格 RFC 9112 防走私、有界流式分段上传、无限长连接与 `RequestCtxPool` 零泄漏 SigV4 授权头显式清零），内置 `k=4, m=2` Reed-Solomon 纠删码、SHA-256 Bit-rot 自动检测与自愈、AWS SigV4 与预签名 URL、分段上传、WORM 对象锁、原生 TLS 1.3（含双向 mTLS）与国密 GM/T 0024 SM2 双证书 TLCP 1.1 终结、WAL 加密持久化 Argon2id/TOTP IAM、Prometheus 指标与零 CDN `svg`/`icons`/`chart`/`loom-ui` Web 管理后台。
 
 ## 安装
 
@@ -10,14 +10,14 @@
 
 ```toml
 [dependencies]
-lin_s3 = { pkg = "lin-community/lin-s3", version = "0.2.0" }
+lin_s3 = { pkg = "lin-community/lin-s3", version = "0.3.0" }
 ```
 
 ## 分层目录结构（`src/` 无环 DAG）
 
 ```text
 lin-s3/
-├── cmd/lin-s3/main.lin          # 独立 CLI 二进制入口
+├── cmd/lin-s3/main.lin          # 独立 CLI 二进制入口（接入 SmartS3Server：HTTP/TLS/TLCP）
 └── src/
     ├── lin_s3.lin               # 根门面，向后兼容导出公共 API
     ├── core/errors.lin          # 强类型 S3 与存储错误模型
@@ -27,25 +27,30 @@ lin-s3/
     ├── storage/                 # RS(4+2) 纠删码与 UUIDv7 分段上传
     │   ├── erasure_store.lin
     │   └── multipart.lin
-    ├── tls/tls_listener.lin     # 原生 TLS 1.3（+mTLS）与国密 GM/T 0024 TLCP 1.1 监听
+    ├── console/console.lin      # 零 CDN Web 管理后台（loom-ui + svg + icons + chart）
     ├── api/s3_api.lin           # S3 HTTP API、WORM 对象锁、Range/ETag、XmlWriter
-    └── console/console.lin      # 内置 loom-ui Web 管理后台（/_console/*）
+    ├── tls/tls_listener.lin     # 证书快照管理（TLS 1.3/mTLS 与 TLCP KeyUsage 校验）与兼容监听器
+    └── ingress/smart_ingress.lin # smart-http ^0.1.0 S3 HTTP/TLS/TLCP 流式接入适配层
 ```
 
-## 核心能力（v0.2.0）
+## 核心能力（v0.3.0）
 
-- **原生 TLS 1.3（含 mTLS）与国密 TLCP 1.1 终结（`src/tls/tls_listener.lin`）**：
-  - 接入纯 Lin `lin-community/tls`（`>=0.5.0`）与 `lin-community/tlcp`（`>=0.1.4`）真实加密监听。
-  - 通过 `S3TlsManager` 实现每连接配置快照零停机证书热切；半套凭据、无效 PEM/DER、`requireClientAuth` 缺少 CA 均在启动前 fail-closed 拒启。
-  - 内置严格反走私 HTTP/1.1 解析器（拦截 obs-fold、CTL/CRLF 注入、重复 `Host` 与 `CL/TE` 冲突），并剥离客户端伪造的 `x-tls-client-cn` 头。
-  - 在 TLS/TLCP 监听下自动为 `/_console` 会话 Cookie 附加 `Secure` 属性。
+- **`smart-http ^0.1.0` 高性能 S3 L7 接入层（`src/ingress/smart_ingress.lin`）**：
+  - 提供 `SmartS3Server`（`BindHttp`、`BindTls`、`BindTlcp`）、`SmartS3Handler`（实现 `smart_http.HttpHandler`）与 `S3StreamUploadDispatcher`（有界流式请求体分发器）。
+  - 内置严格 RFC 9112 请求走私防御（拦截 `CL+TE`、重复 `Host`、obs-fold、CTL/CRLF 注入）。
+  - 支持有界流式上传（`PutObject` 及含 `Transfer-Encoding: chunked` 的分段上传 `UploadPart`），超限 fail-closed 返回 `413 EntityTooLarge` 并在请求结束后立即清零缓冲区。
+  - 默认 `maxKeepAliveRequests = 0`（无限长连接）、`TCP_NODELAY`、管线化合并刷写，并通过 `RequestCtxPool` 在上下文复用前显式清零 SigV4 `Authorization` 头与控制台 Cookie（`PoolStats()` 可观测）。
+  - 直接复用 `smart-http` 原生 `.WithTls(...)` 与 `.WithTlcp(...)` 传输适配器支持 TLS 1.3（+mTLS）与国密 GM/T 0024 SM2 双证书 TLCP 1.1（`ECC_SM4_GCM_SM3` / `ECC_SM4_CBC_SM3`），剥离伪造 `x-tls-client-cn` 头并在加密连接下自动为 `/_console` 会话 Cookie 附加 `Secure` 属性。
+- **零 CDN 嵌入式 Web 管理后台（`src/console/console.lin`）**：
+  - 集成 `loom-ui`、`svg ^0.1.0`（`svg.SanitizeSvg`）、`icons ^0.1.0`（`DefaultIconSet`）与 `chart ^0.2.1`（`chart.RenderSvg`），零外部 CDN 依赖。
+  - 每次响应生成独立 CSPRNG `Content-Security-Policy` Nonce（`default-src 'none'; style-src 'self' 'nonce-...'`，禁止 `'unsafe-inline'` 与 `'unsafe-eval'`）、`X-Frame-Options: DENY`、`HttpOnly; SameSite=Strict` Cookie 与恒定时间 CSRF 校验。
+  - 在总览页内联渲染 XSS 安全的矢量 SVG 图表与图标：包括 `RS(4+2)` 磁盘健康度（`d0..d5`）、纠删码容错余量与对象统计、以及实时 S3 吞吐与自愈遥测图表。
+- **TLS 1.3（+mTLS）与国密 SM2 双证书 TLCP 1.1 证书管理（`src/tls/tls_listener.lin`）**：
+  - `S3TlsManager` 在安装阶段 fail-closed 严格校验 X.509 与 GM/T 0024 双证书 KeyUsage 分离（`tlcp.VerifyDualCertChainAt`：签名证书具备 `digitalSignature`，加密证书具备 `keyEncipherment`/`dataEncipherment`），并支持零停机热切快照。
 - **动态子 IAM AccessKey 加密 WAL 持久化（`src/auth/iam.lin`）**：
-  - 子 AccessKey 的创建、启停与吊销均通过 `storage_kit.WalWriter` 先落盘 `sync` 至 `<dataDir>/iam.wal` 再更新内存状态。
-  - 子密钥在落盘时使用 AES-256-GCM（12B 随机 nonce + `op|accessKey` AAD）加密存储（支持独立主密钥 `LIN_S3_IAM_WAL_KEY` / `--iam-wal-key`，未设置时由 root 密码派生），并在加解密完成后立即通过 `cipher.Zeroize()` 清零临时轮密钥，绝不写入日志或明文落盘。
-  - 重启回放严格校验 CRC32C、拒绝截断尾部或篡改记录、拒绝错误密钥，并永久防止已吊销密钥复活。
+  - 子密钥的创建、启停与吊销经 `storage_kit.WalWriter` 先落盘 `sync` 至 `<dataDir>/iam.wal`，使用 AES-256-GCM（12B 随机 nonce + `op|accessKey` AAD，临时轮密钥经 `cipher.Zeroize()` 立即清零）加密存储；零硬编码密码（`prod` 模式 fail-closed）、Argon2id + 原子防重放 TOTP、有界会话（`MAX_CONSOLE_SESSIONS = 1024`）与 CRC32C `audit.wal`。
 - **`k=4, m=2` Reed-Solomon 纠删码与 Bit-rot 自愈（`src/storage/erasure_store.lin`）**：将对象切分为 4 数据片 + 2 校验片原子落盘至 `d0..d5`，容忍任意 2 盘缺片或静默字节翻转并支持读取自动重建与按需自愈。
-- **AWS SigV4、预签名 URL、S3 HTTP API 与分段上传**：完整覆盖桶/对象/分段上传、`Range` 206/416、`If-None-Match` 304 与 WORM（`PUT`/`DELETE`/`Multipart` 均防覆盖），所有 XML 经 `xml.XmlWriter` 严格转义输出。
-- **IAM 安全与 `loom-ui` Web 管理后台（`src/console/console.lin`）**：零硬编码密码（`prod` 模式 fail-closed）、Argon2id + 原子防重放 TOTP（`lastTotpStep`）、有界会话（`MAX_CONSOLE_SESSIONS = 1024`）、CSPRNG CSP Nonce（失败 `500`）、全量 POST CSRF 防护、CRC32C `audit.wal` 以及 `/healthz`、`/readyz`、`/metrics`。
+- **AWS SigV4、预签名 URL、S3 HTTP API、WORM 与分段上传**：完整覆盖桶/对象/分段上传、`Range` 206/416、`If-None-Match` 304 与 WORM（`PUT`/`DELETE`/`Multipart` 均防覆盖），所有 XML 经 `xml.XmlWriter` 严格转义输出，并提供 `/healthz`、`/readyz`、`/metrics`。
 
 ## 快速启动
 
@@ -65,21 +70,21 @@ lin run ./cmd/lin-s3 -- \
 
 如需同时启用国密 TLCP 1.1 监听，可额外指定 `--tlcp-listen 0.0.0.0:9444` 及 `--tlcp-sign-cert`/`--tlcp-sign-key`/`--tlcp-enc-cert`/`--tlcp-enc-key`（私钥为 32 字节原始 SM2 标量）。
 
-## 已验证体积与性能指标
+## 验证与基准（v0.3.0）
 
-实测环境：`aarch64-macos`（`lin 0.22.0-dev`，`--opt speed --strip`）：
+验证环境：`aarch64-macos`（`lin 0.22.0-dev`）：
 
-- **单二进制体积**：**`5.57 MiB`**（`5,836,660 B`，含 `tls` + `tlcp`）
-- **内存占用**：空载 RSS **`20.39 MiB`** · 压测后 RSS **`27.06 MiB`**
-- **HTTP（`ab -n 3000 -c 16 -k`）**：`/healthz` **`85,883.60 req/s`**（P99 `0 ms`）· 预签名 4 KiB RS(4+2) GET **`9,455.85 req/s`**（P99 `4 ms`）
-- **TLS 1.3 mTLS（Node v24 OpenSSL 3）**：`/healthz` **`10,249.5 req/s`** · 4 KiB RS(4+2) GET **`3,538.5 req/s`**（无证书拒收、`Secure` Cookie 已验证）
-- **自愈与安全端到端**：WORM 禁止 `DELETE`/`PUT`/`Multipart` 覆盖（`403`）、拦截 TOTP 重放、物理删除 `d0` 并篡改 `d1` 1 字节后自动重建自愈且 SHA-256 精确一致
-- **测试**：`7/7` ×4（`none` `14.15s` / `size` `16.39s` / `speed` `12.80s` / `--race` `5.18s`）；本机、`cmd/lin-s3` 与 `x86_64-linux` 均 `0w`
+- **静态检查**：`lin fmt --check .` 通过；`lin check --deny-warnings --include-tests .`、`lin check --target x86_64-linux --deny-warnings .` 与 `lin check --deny-warnings cmd/lin-s3` 均 `0` 告警。
+- **四档测试矩阵（`lin test --no-cache` ×4）**：`--opt=none`、`--opt=size`、`--opt=speed`、`--race` 全部 `12/12` 通过，覆盖 `smart-http` 并发长连接 S3 CRUD、有界流式/分块 Multipart Upload、RS(4+2) 物理缺片+比特翻转回环自愈、RFC 9112 防走私与 `413` 上限、SigV4 `Authorization` 池清零、TLS 1.3 + mTLS、真实国密 SM2 双证书 TLCP 1.1（`ECC_SM4_GCM_SM3` 与 `ECC_SM4_CBC_SM3` + mTLS + KeyUsage 校验）以及零 CDN CSP Nonce 控制台 SVG/图标/图表渲染。
+- **微基准（`lin bench --no-cache --samples 3 --time 150ms .`）**：
+  - `BenchSigV4SignAndVerify`：`~12.7 us`
+  - `BenchConsoleInlineSvgChartsAndIcons`：`~79.8 us`
+  - `BenchSmartHttpS3IngressConnEngineZeroize`：`~7.7 us`
 
-## 诚实说明
+## 说明
 
-- `S3TlcpServer` 未在 `lin-s3` 仓内做 SM2 双证书 CA 联调回环（已在 `lin-community/tlcp` 仓内覆盖）。
 - 控制台会话保持在有界内存中（`MAX_CONSOLE_SESSIONS = 1024`）。
+- 在 `0.22.0-dev` 工具链下，同时链接 `std.http` 与 `lin-community/tls` 时运行 `lin bench` 建议附加 `--no-cache`。
 
 ## 许可证
 

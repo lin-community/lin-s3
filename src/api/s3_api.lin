@@ -258,7 +258,7 @@ fun XmlResponse(status: I64, body: String, requestId: String) -> http.Response {
 	let hdrs: Map[String, String] = [:]
 	hdrs.Set("Content-Type", "application/xml; charset=utf-8")
 	hdrs.Set("x-amz-request-id", requestId)
-	hdrs.Set("Server", "lin-s3/0.2.0")
+	hdrs.Set("Server", "lin-s3/0.3.0")
 	http.Response{
 		status: status
 		statusText: s3_core.ReasonText(status)
@@ -274,7 +274,7 @@ pub fun ErrorXmlResponse(err: s3_core.S3Error, requestId: String) -> http.Respon
 fun EmptyResponse(status: I64, requestId: String) -> http.Response {
 	let hdrs: Map[String, String] = [:]
 	hdrs.Set("x-amz-request-id", requestId)
-	hdrs.Set("Server", "lin-s3/0.2.0")
+	hdrs.Set("Server", "lin-s3/0.3.0")
 	http.Response{
 		status: status
 		statusText: s3_core.ReasonText(status)
@@ -495,9 +495,15 @@ def S3Server {
 		}
 	}
 
-	/// Builds the acyclic `ConsoleContext` view for `/_console/*` handlers.
+	/// Builds the acyclic `ConsoleContext` view for `/_console/*` handlers with live telemetry snapshot.
 	pub fun BuildConsoleContext(self) -> console.ConsoleContext {
 		let s = self
+		let tel = console.ConsoleTelemetry{
+			requestsTotal: self.metrics.requestsTotal.Get()
+			bytesWrittenTotal: self.metrics.bytesWrittenTotal.Get()
+			bytesReadTotal: self.metrics.bytesReadTotal.Get()
+			healsTotal: self.metrics.healsTotal.Get()
+		}
 		console.ConsoleContext{
 			store: self.store
 			iam: self.iam
@@ -506,6 +512,7 @@ def S3Server {
 				_ = s.metrics.healsTotal.Add(n as F64)
 			}
 			onRefresh: () => { s.RefreshGauges() }
+			telemetry: tel
 		}
 	}
 
@@ -689,7 +696,7 @@ def S3Server {
 			hdrs.Set("Accept-Ranges", "bytes")
 			hdrs.Set("Last-Modified", meta.lastModifiedIso)
 			hdrs.Set("x-amz-request-id", reqId)
-			hdrs.Set("Server", "lin-s3/0.2.0")
+			hdrs.Set("Server", "lin-s3/0.3.0")
 			if contentRange.Len() > 0 {
 				hdrs.Set("Content-Range", contentRange)
 			}

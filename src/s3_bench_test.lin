@@ -1,0 +1,72 @@
+//! Micro-benchmarks for `lin-s3` v0.3: SigV4 sign+verify, zero-CDN inline SVG console
+//! charts/icons, and Sans-IO `smart-http` S3 ingress + `RequestCtxPool` zeroization.
+
+@file:When(BuildTarget.IS_TEST)
+
+import lin_s3.storage
+import smart_http
+import std.http
+import std.testing
+
+@Bench
+fun BenchSigV4SignAndVerify(b: ^testing.Bench) {
+	let now: I64 = 1750000000
+	let ak = "AKBENCH01"
+	let sk = "BenchSecretKeyForSigV4Performance2026"
+	let payload = b"benchmark-s3-object-payload-0123456789abcdef"
+	let lookup: (String) -> ?String = (k) => if k == ak { .Some(sk) } else { .None }
+	let hdrs = SignRequestV4("PUT", "/bench-bkt/obj.bin", "", "127.0.0.1:9000", payload, ak, sk, "us-east-1", now)
+	b.SetBytes(payload.Len())
+	b.Iter { =>
+		let ok = match VerifySigV4Header("PUT", "/bench-bkt/obj.bin", [], hdrs, payload, "us-east-1", now, lookup) {
+			.Ok(_) => 1
+			.Err(_) => 0
+		}
+		b.Keep(ok)
+	}
+}
+
+@Bench
+fun BenchConsoleInlineSvgChartsAndIcons(b: ^testing.Bench) {
+	let disks: List[storage.DiskStatus] = [
+		storage.DiskStatus{ diskId: "d0"; path: "/data/d0"; online: true },
+		storage.DiskStatus{ diskId: "d1"; path: "/data/d1"; online: true },
+		storage.DiskStatus{ diskId: "d2"; path: "/data/d2"; online: true },
+		storage.DiskStatus{ diskId: "d3"; path: "/data/d3"; online: true },
+		storage.DiskStatus{ diskId: "d4"; path: "/data/d4"; online: true },
+		storage.DiskStatus{ diskId: "d5"; path: "/data/d5"; online: true },
+	]
+	let tel = ConsoleTelemetry{
+		requestsTotal: 1280.0
+		bytesWrittenTotal: 4194304.0
+		bytesReadTotal: 16777216.0
+		healsTotal: 2.0
+	}
+	b.Iter { =>
+		let c1 = RenderDiskHealthChartSvg(disks)
+		let c2 = RenderThroughputChartSvg(tel, 8388608)
+		let ic = RenderConsoleIconSvg("hard-drive", 16, "#0EA5E9")
+		b.Keep(c1.Len() + c2.Len() + ic.Len())
+	}
+}
+
+@Bench
+fun BenchSmartHttpS3IngressConnEngineZeroize(b: ^testing.Bench) {
+	let rawReq = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9000\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AK/20261229/us-east-1/s3/aws4_request\r\nConnection: keep-alive\r\n\r\n"
+	let cfg = BuildS3HttpServerConfig(S3IngressConfig.Default())
+	let poolBox = box smart_http.RequestCtxPool.New(4)
+	let engBox = box smart_http.HttpConnEngine.New(cfg, "127.0.0.1:9000", false, "")
+	let handler: smart_http.HttpHandlerFn = (var ctx: smart_http.RequestCtx) => {
+		let req = RequestCtxToS3Request(ctx, ctx.Body())
+		let resp = http.Response.Ok(req.path)
+		WriteS3ResponseToCtx(var ctx, resp)
+	}
+	b.SetBytes(rawReq.Len())
+	b.Iter { =>
+		let emitted = box 0
+		let step = (*engBox).Feed(rawReq, var *poolBox, handler) { out =>
+			*emitted = *emitted + out.Len()
+		}
+		b.Keep(*emitted + step.requestsCompleted)
+	}
+}

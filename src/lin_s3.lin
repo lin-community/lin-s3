@@ -1,11 +1,13 @@
-//! `lin-s3` root facade re-exporting public core, storage, auth, console, api, and tls APIs.
+//! `lin-s3` root facade re-exporting public core, storage, auth, console, api, tls, and ingress APIs.
 
 import lin_s3.api
 import lin_s3.auth
 import lin_s3.console
 import lin_s3.core as s3_core
+import lin_s3.ingress
 import lin_s3.storage
 import lin_s3.tls as s3_tls
+import smart_http
 import std.http
 import tlcp
 import tls
@@ -224,7 +226,28 @@ pub fun RandomHex(byteLen: I64) -> String ! s3_core.S3Error {
 }
 
 // --- console ---
+pub type ConsoleTelemetry = console.ConsoleTelemetry
 pub type ConsoleContext = console.ConsoleContext
+
+pub fun SanitizeConsoleSvg(rawSvg: String) -> String {
+	console.SanitizeConsoleSvg(rawSvg)
+}
+
+pub fun RenderConsoleIconSvg(name: String, size: I64, color: String) -> String {
+	console.RenderConsoleIconSvg(name, size, color)
+}
+
+pub fun RenderDiskHealthChartSvg(disks: List[storage.DiskStatus]) -> String {
+	console.RenderDiskHealthChartSvg(disks)
+}
+
+pub fun RenderErasureResilienceChartSvg(disks: List[storage.DiskStatus], buckets: I64, objects: I64) -> String {
+	console.RenderErasureResilienceChartSvg(disks, buckets, objects)
+}
+
+pub fun RenderThroughputChartSvg(telemetry: console.ConsoleTelemetry, logicalBytes: I64) -> String {
+	console.RenderThroughputChartSvg(telemetry, logicalBytes)
+}
 
 pub fun HandleConsoleRequest(
 	srv: console.ConsoleContext,
@@ -311,4 +334,28 @@ pub fun LoadTlcpConfigFromFiles(
 	requireClientAuth: Bool,
 ) -> tlcp.TlcpServerConfig ! s3_core.S3Error {
 	s3_tls.LoadTlcpConfigFromFiles(signCertPath, signKeyPath, encCertPath, encKeyPath, clientCaPath, requireClientAuth)
+}
+
+// --- ingress (smart-http v0.3) ---
+pub type S3IngressConfig = ingress.S3IngressConfig
+pub type S3IngressStats = ingress.S3IngressStats
+pub type SmartS3Handler = ingress.SmartS3Handler
+pub type S3StreamUploadDispatcher = ingress.S3StreamUploadDispatcher
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub type SmartS3Server = ingress.SmartS3Server
+
+pub fun BuildS3HttpLimits(cfg: ingress.S3IngressConfig) -> smart_http.HttpLimits {
+	ingress.BuildS3HttpLimits(cfg)
+}
+
+pub fun BuildS3HttpServerConfig(cfg: ingress.S3IngressConfig) -> smart_http.HttpServerConfig {
+	ingress.BuildS3HttpServerConfig(cfg)
+}
+
+pub fun RequestCtxToS3Request(ctx: smart_http.RequestCtx, bodyBytes: Slice[U8]) -> http.Request {
+	ingress.RequestCtxToS3Request(ctx, bodyBytes)
+}
+
+pub fun WriteS3ResponseToCtx(var ctx: smart_http.RequestCtx, resp: http.Response) {
+	ingress.WriteS3ResponseToCtx(var ctx, resp)
 }

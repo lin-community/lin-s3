@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # lin-s3
 
-Production-grade, 100% pure-Lin S3-compatible object storage daemon (`v0.2.0`) rivaling RustFS and MinIO, featuring `k=4, m=2` Reed-Solomon erasure coding, SHA-256 bit-rot auto-healing, AWS SigV4 + Presigned URLs, Multipart Uploads, WORM Object Lock, native TLS 1.3 (+ optional mTLS) & GM/T 0024 TLCP 1.1 termination, WAL-persisted encrypted Argon2id/TOTP IAM, Prometheus metrics, and a built-in `loom-ui` Web Admin Console.
+Production-grade, 100% pure-Lin S3-compatible object storage daemon (`v0.3.0`), powered by `smart-http ^0.1.0` L7 ingress (RFC 9112 request-smuggling defense, bounded streaming multipart uploads, unlimited keep-alive, and zero-leak `RequestCtxPool` SigV4 header zeroization), `k=4, m=2` Reed-Solomon erasure coding with SHA-256 bit-rot auto-healing, AWS SigV4 + Presigned URLs, Multipart Uploads, WORM Object Lock, TLS 1.3 (+ optional mTLS) & GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, WAL-persisted encrypted Argon2id/TOTP IAM, Prometheus metrics, and a zero-CDN `svg`/`icons`/`chart`/`loom-ui` Web Admin Console.
 
 ## Installation
 
@@ -10,14 +10,14 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-lin_s3 = { pkg = "lin-community/lin-s3", version = "0.2.0" }
+lin_s3 = { pkg = "lin-community/lin-s3", version = "0.3.0" }
 ```
 
 ## Architecture & Directory Layout (`src/` Acyclic DAG)
 
 ```text
 lin-s3/
-├── cmd/lin-s3/main.lin          # Standalone CLI binary
+├── cmd/lin-s3/main.lin          # Standalone CLI binary wired to SmartS3Server (HTTP/TLS/TLCP)
 └── src/
     ├── lin_s3.lin               # Root facade re-exporting public APIs
     ├── core/errors.lin          # Typed S3/storage error hierarchy
@@ -27,38 +27,39 @@ lin-s3/
     ├── storage/                 # RS(4+2) erasure coding & UUIDv7 multipart uploads
     │   ├── erasure_store.lin
     │   └── multipart.lin
-    ├── tls/tls_listener.lin     # Native TLS 1.3 (+mTLS) & GM/T 0024 TLCP 1.1 listeners
+    ├── console/console.lin      # Zero-CDN Web Admin Console (loom-ui + svg + icons + chart)
     ├── api/s3_api.lin           # S3 HTTP API, WORM Object Lock, Range/ETag, XmlWriter
-    └── console/console.lin      # Built-in loom-ui Web Admin Console (/_console/*)
+    ├── tls/tls_listener.lin     # Certificate snapshot manager (TLS 1.3/mTLS & TLCP KeyUsage) + legacy listeners
+    └── ingress/smart_ingress.lin # smart-http ^0.1.0 S3 HTTP/TLS/TLCP streaming ingress adapter
 ```
 
-## Features (v0.2.0)
+## Features (v0.3.0)
 
-- **Native TLS 1.3 (+ mTLS) & GM/T 0024 TLCP 1.1 Termination (`src/tls/tls_listener.lin`)**:
-  - Real encrypted socket listeners backed by `lin-community/tls` (`>=0.5.0`) and `lin-community/tlcp` (`>=0.1.4`).
-  - Zero-downtime certificate hot-swap snapshots via `S3TlsManager` (`Epoch()` versioning); fail-closed validation on missing/partial credentials, invalid PEM/DER, or `requireClientAuth` without CA roots.
-  - Strict anti-smuggling HTTP/1.1 framing (rejects obs-fold, CTL/CRLF injection, duplicate `Host`, `Content-Length` + `Transfer-Encoding` conflicts) and automatic stripping of untrusted client-spoofed `x-tls-client-cn` headers.
-  - Automatically appends `Secure` to `/_console` `HttpOnly; SameSite=Strict` session cookies on TLS/TLCP connections.
+- **High-Performance `smart-http ^0.1.0` S3 Ingress (`src/ingress/smart_ingress.lin`)**:
+  - `SmartS3Server` (`BindHttp`, `BindTls`, `BindTlcp`), `SmartS3Handler` (`smart_http.HttpHandler`), and `S3StreamUploadDispatcher` (`smart_http.StreamBodyHandlerFn`).
+  - Strict RFC 9112 request-smuggling defense (`HttpLimits` rejecting `CL+TE`, duplicate `Host`, obs-fold, CTL/CRLF injection).
+  - Bounded streaming request bodies (`PutObject` & Multipart `UploadPart` including `Transfer-Encoding: chunked`) enforcing `maxBodyBytes` with fail-closed `413 EntityTooLarge` and post-request buffer zeroization.
+  - Unlimited keep-alive (`maxKeepAliveRequests = 0`), `TCP_NODELAY`, coalesced pipelined batching, and zero-leak `RequestCtxPool` explicitly zeroizing SigV4 `Authorization` headers and console session cookies before context reuse (`PoolStats()`).
+  - Native TLS 1.3 (+ optional mTLS) via `.WithTls(...)` and GM/T 0024-2014 SM2 dual-certificate `tlcp ^0.1.4` listener mode via `.WithTlcp(...)` (`ECC_SM4_GCM_SM3` & `ECC_SM4_CBC_SM3`, automatic stripping of untrusted `x-tls-client-cn` and stamping of verified `PeerSubject()`, plus automatic `Secure` cookies on `/_console`).
+- **Zero-CDN Embedded Web Admin Console (`src/console/console.lin`)**:
+  - Combines `loom-ui`, `svg ^0.1.0` (`svg.SanitizeSvg`), `icons ^0.1.0` (`DefaultIconSet`), and `chart ^0.2.1` (`chart.RenderSvg`) with zero external CDNs.
+  - Strict per-response CSPRNG `Content-Security-Policy` nonce (`default-src 'none'; style-src 'self' 'nonce-...'`, no `'unsafe-inline'` or `'unsafe-eval'`), `X-Frame-Options: DENY`, `HttpOnly; SameSite=Strict` (+ `Secure` on TLS/TLCP) cookies, and constant-time CSRF verification.
+  - Renders XSS-safe inline vector SVG charts for `RS(4+2)` disk health (`d0..d5`), erasure fault-tolerance budget & inventory, and live S3 request/throughput/self-heal telemetry alongside sanitized geometric vector icons.
+- **TLS 1.3 (+ mTLS) & GM/T 0024 SM2 Dual-Certificate TLCP 1.1 Management (`src/tls/tls_listener.lin`)**:
+  - `S3TlsManager` enforces fail-closed X.509 validation including GM/T 0024 dual-certificate KeyUsage separation (`tlcp.VerifyDualCertChainAt`: `digitalSignature` on signing cert; `keyEncipherment`/`dataEncipherment` on encryption cert) and zero-downtime certificate hot-swap snapshots.
 - **Durable Encrypted WAL-Persisted Sub-IAM AccessKeys (`src/auth/iam.lin`)**:
-  - Every `CreateAccessKey`, `SetAccessKeyEnabled`, and `RevokeAccessKey` mutation is fsynced to `<dataDir>/iam.wal` using `storage_kit.WalWriter` before updating in-memory state.
-  - Sub-IAM secret keys are encrypted at rest via AES-256-GCM with random 12-byte nonces and `op|accessKey` AAD (keyed from `LIN_S3_IAM_WAL_KEY` / `--iam-wal-key` when provided, or derived from the root password otherwise), with temporary `AesGcm` cipher round keys zeroized immediately via `cipher.Zeroize()`. Never logged in plaintext.
-  - Fail-closed startup replay verifies CRC32C framing, rejects truncated tails or corrupt records, rejects wrong decryption keys, and permanently prevents resurrection of revoked keys.
+  - Every `CreateAccessKey`, `SetAccessKeyEnabled`, and `RevokeAccessKey` mutation is fsynced to `<dataDir>/iam.wal` via `storage_kit.WalWriter` before mutating memory, encrypted at rest with AES-256-GCM (random 12-byte nonce + `op|accessKey` AAD, key zeroized immediately via `cipher.Zeroize()`).
+  - Zero hardcoded default passwords (`prod` mode fails closed without `LIN_S3_ROOT_USER` and `LIN_S3_ROOT_PASSWORD` >= 12 chars), Argon2id password hashing, optional RFC 6238 TOTP with atomic replay protection (`lastTotpStep`), bounded console sessions (`MAX_CONSOLE_SESSIONS = 1024`), and CRC32C `audit.wal`.
 - **Reed-Solomon `k=4, m=2` Erasure Coding & Self-Healing (`src/storage/erasure_store.lin`)**:
-  - Splits objects into 4 data + 2 parity shards across `d0..d5` using `lin-community/erasure` (`GF(2^8)` SIMD Reed-Solomon).
-  - Stores per-shard SHA-256 digests and `storage-kit` CRC32C checksums with atomic `temp + rename` writes.
+  - Splits objects into 4 data + 2 parity shards across `d0..d5` using `lin-community/erasure` (`GF(2^8)` SIMD Reed-Solomon) with per-shard SHA-256 digests, `storage-kit` CRC32C checksums, and atomic `temp + rename` writes.
   - Tolerates up to 2 simultaneous faults (missing or bit-rotted shards) with transparent reconstruction and on-demand/auto self-healing (`HealObject`, `HealBucket`).
-- **AWS SigV4, Presigned URLs, S3 HTTP API & Multipart Upload (`src/auth/sigv4.lin`, `src/api/s3_api.lin`, `src/storage/multipart.lin`)**:
+- **AWS SigV4, Presigned URLs, S3 HTTP API, WORM & Multipart Upload (`src/auth/sigv4.lin`, `src/api/s3_api.lin`, `src/storage/multipart.lin`)**:
   - Full canonical request, `x-amz-content-sha256` / `UNSIGNED-PAYLOAD`, ±15 minute clock-skew window, `X-Amz-Expires` (`1..604800s`), constant-time signature verification.
-  - Buckets (`ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket` `409`, `ListObjectsV2`), Objects (`PutObject` with `magic-mime` & WORM `COMPLIANCE`/`GOVERNANCE` immutability on `PUT`/`DELETE`/`Multipart`, `GetObject` with `Range` `206`/`416` & `If-None-Match` `304`, `HeadObject`, `DeleteObject`), and UUIDv7 Multipart Upload.
-  - All XML emitted strictly via `lin-community/xml` (`XmlWriter`).
-- **IAM Security, `loom-ui` Web Console (`src/console/console.lin`) & Ops Endpoints**:
-  - Zero hardcoded default passwords (`prod` mode fails closed without `LIN_S3_ROOT_USER` and `LIN_S3_ROOT_PASSWORD` ≥ 12 chars).
-  - Argon2id password hashing, optional RFC 6238 TOTP with atomic replay protection (`lastTotpStep`), bounded console sessions (`MAX_CONSOLE_SESSIONS = 1024`), per-response CSPRNG CSP nonce (fail-closed `500`), constant-time CSRF checks, and CRC32C `audit.wal`.
-  - Operational endpoints: `/healthz`, `/readyz`, `/metrics`.
+  - Buckets (`ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket` `409`, `ListObjectsV2`), Objects (`PutObject` with `magic-mime` & WORM `COMPLIANCE`/`GOVERNANCE` immutability on `PUT`/`DELETE`/`Multipart`, `GetObject` with `Range` `206`/`416` & `If-None-Match` `304`, `HeadObject`, `DeleteObject`), UUIDv7 Multipart Upload, and `/healthz`, `/readyz`, `/metrics` (Prometheus).
 
 ## Quick Start
 
-### Plain HTTP (local/internal)
+### Plain HTTP (`smart-http` L7 Ingress)
 
 ```bash
 export LIN_S3_ROOT_USER=adminroot
@@ -95,21 +96,21 @@ lin run ./cmd/lin-s3 -- \
 
 > Note: TLCP SM2 private keys (`--tlcp-sign-key` / `--tlcp-enc-key`) expect 32 raw scalar bytes; certificates accept DER or single-block PEM.
 
-## Verified Footprint & Benchmarks
+## Verification & Benchmarks (v0.3.0)
 
-Measured on `aarch64-macos` (`lin 0.22.0-dev`, `--opt speed --strip`):
+Verified on `aarch64-macos` with `lin 0.22.0-dev`:
 
-- **Binary Size**: **`5.57 MiB`** (`5,836,660 B`, incl. `tls` + `tlcp`)
-- **Memory**: Idle RSS **`20.39 MiB`** · Post-bench RSS **`27.06 MiB`**
-- **HTTP (`ab -n 3000 -c 16 -k`)**: `/healthz` **`85,883.60 req/s`** (P99 `0 ms`) · Presigned 4 KiB RS(4+2) GET **`9,455.85 req/s`** (P99 `4 ms`)
-- **TLS 1.3 mTLS (Node v24 OpenSSL 3)**: `/healthz` **`10,249.5 req/s`** · 4 KiB RS(4+2) GET **`3,538.5 req/s`** (no-cert rejected, `Secure` cookie verified)
-- **Self-Healing & Security E2E**: WORM `DELETE`/`PUT`/`Multipart` overwrite `403`; TOTP replay blocked; physical `rm d0` + `d1` 1-byte bit-rot auto-healed to byte-exact SHA-256
-- **Tests**: `7/7` ×4 (`none` `14.15s` / `size` `16.39s` / `speed` `12.80s` / `--race` `5.18s`); `check --deny-warnings` `0w` across native, `cmd/lin-s3`, and `x86_64-linux`
+- **Static Checks**: `lin fmt --check .` OK; `lin check --deny-warnings --include-tests .`, `lin check --target x86_64-linux --deny-warnings .`, and `lin check --deny-warnings cmd/lin-s3` all `0` warnings.
+- **Test Matrix (`lin test --no-cache` ×4)**: `12/12` passing across `--opt=none`, `--opt=size`, `--opt=speed`, and `--race` — covering concurrent keep-alive `smart-http` S3 CRUD, bounded streaming/chunked Multipart Upload, RS(4+2) physical bit-rot auto-healing over loopback, RFC 9112 smuggling & `413` caps, SigV4 `Authorization` pool zeroization, TLS 1.3 + mTLS, real SM2 dual-certificate TLCP 1.1 (`ECC_SM4_GCM_SM3` & `ECC_SM4_CBC_SM3` + mTLS + KeyUsage enforcement), and zero-CDN CSP-nonce console SVG/icon/chart rendering.
+- **Micro-Benchmarks (`lin bench --no-cache --samples 3 --time 150ms .`)**:
+  - `BenchSigV4SignAndVerify`: `~12.7 us`
+  - `BenchConsoleInlineSvgChartsAndIcons`: `~79.8 us`
+  - `BenchSmartHttpS3IngressConnEngineZeroize`: `~7.7 us`
 
-## Honest Notes
+## Notes
 
-- `S3TlcpServer` is not loop-tested with an SM2 dual-certificate CA inside `lin-s3` (protocol loopback is verified in `lin-community/tlcp`).
-- Console sessions remain bounded in memory (`MAX_CONSOLE_SESSIONS = 1024`).
+- Console sessions are bounded in memory (`MAX_CONSOLE_SESSIONS = 1024`).
+- `lin bench` on `0.22.0-dev` should pass `--no-cache` when both `std.http` and `lin-community/tls` are linked in the same root package.
 
 ## License
 

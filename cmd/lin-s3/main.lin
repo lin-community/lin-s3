@@ -1,56 +1,12 @@
-//! `lin-s3` CLI binary: pure-Lin S3-compatible object storage daemon (`k=4, m=2` RS,
-//! native TLS 1.3 (+mTLS) & GM/T 0024 TLCP 1.1 termination, WAL-persisted IAM, and Web Console).
+//! `lin-s3` CLI binary: pure-Lin S3-compatible object storage daemon (`v0.3.0`) powered by
+//! `smart-http ^0.1.0` L7 ingress (RFC 9112 anti-smuggling, bounded streaming multipart uploads,
+//! unlimited keep-alive, zero-leak `RequestCtxPool`), `k=4, m=2` RS erasure coding,
+//! native TLS 1.3 (+mTLS) & GM/T 0024 SM2 dual-cert TLCP 1.1 termination, WAL-persisted IAM,
+//! and zero-CDN `svg`/`icons`/`chart`/`loom-ui` Web Console.
 
 import lin_s3
-import std.http
-import std.net
 import std.os
 import std.strings
-import std.time
-
-fun ParseListenAddr(raw: String) -> net.SocketAddr ! String {
-	var colonIdx: I64 = -1
-	var i: I64 = 0
-	for i < raw.Len() {
-		if raw.ByteAt(i) == b':' {
-			colonIdx = i
-		}
-		i += 1
-	}
-	if colonIdx < 0 {
-		return .Err("listen address must be host:port")
-	}
-	let host = raw.Slice(0, colonIdx)
-	let portStr = raw.Slice(colonIdx + 1, raw.Len())
-	var port: I64 = 0
-	var p: I64 = 0
-	for p < portStr.Len() {
-		let b = portStr.ByteAt(p)
-		if b < b'0' || b > b'9' {
-			return .Err("invalid port in listen address")
-		}
-		port = port * 10 + (b - b'0') as I64
-		p += 1
-	}
-	if port < 0 || port > 65535 {
-		return .Err("port out of range")
-	}
-	let ip = if host == "" || host == "0.0.0.0" {
-		net.IpAddr.V4([0u8, 0u8, 0u8, 0u8])
-	} else if host == "127.0.0.1" || host == "localhost" {
-		net.IpAddr.LocalhostV4()
-	} else {
-		match net.Resolve(host) {
-			.Ok(ips) => if ips.Len() > 0 {
-				ips[0]
-			} else {
-				return .Err("could not resolve listen host")
-			}
-			.Err(e) => return .Err("resolve failed: " + e.ToString())
-		}
-	}
-	.Ok(net.SocketAddr.New(ip, port as U16))
-}
 
 fun ParseBoolFlag(raw: String) -> Bool {
 	let v = raw.Trim().ToAsciiLower()
@@ -217,9 +173,11 @@ pub fun Main() -> I64 {
 		srv.Close()
 	}
 
+	let ingressCfg = lin_s3.S3IngressConfig.Default()
 	let creds = srv.iam.RootCredentials()
+
 	if wantsTls {
-		let httpsSrv = match lin_s3.S3TlsServer.Bind(srv, tlsMgr, listen) {
+		let httpsSrv = match lin_s3.SmartS3Server.BindTls(srv, tlsMgr, listen, ingressCfg) {
 			.Ok(s) => s
 			.Err(e) => {
 				Println("lin-s3 HTTPS bind failed: " + e.ToString())
@@ -227,28 +185,39 @@ pub fun Main() -> I64 {
 			}
 		}
 		if wantsTlcp {
-			let gmSrv = match lin_s3.S3TlcpServer.Bind(srv, tlsMgr, tlcpListen) {
+			let gmSrv = match lin_s3.SmartS3Server.BindTlcp(srv, tlsMgr, tlcpListen, ingressCfg) {
 				.Ok(s) => s
 				.Err(e) => {
 					Println("lin-s3 TLCP bind failed: " + e.ToString())
 					return 1
 				}
 			}
-			gmSrv.StartBackground()
-			Println("lin-s3 v0.2.0 TLCP 1.1 listening on tlcp://" + tlcpListen)
+			match gmSrv.Start() {
+				.Ok(_) => {}
+				.Err(e) => {
+					Println("lin-s3 TLCP start failed: " + e.ToString())
+					return 1
+				}
+			}
+			Println("lin-s3 v0.3.0 smart-http TLCP 1.1 listening on tlcp://" + tlcpListen)
 		}
 		let mtlsTag = if tlsRequireClientAuth || tlsClientCa.Len() > 0 {
 			", mTLS=on"
 		} else {
 			""
 		}
-		Println("lin-s3 v0.2.0 listening on https://" + listen + " (mode=" + mode + ", data=" +
-			dataDir + ", RS=4+2, TLS=1.3" + mtlsTag + ")")
+		Println("lin-s3 v0.3.0 smart-http listening on https://" + listen + " (mode=" + mode +
+			", data=" + dataDir + ", RS=4+2, TLS=1.3" + mtlsTag + ")")
 		if mode.ToAsciiLower() != "prod" {
 			Println("lin-s3 root access key: " + creds.0)
 		}
-		httpsSrv.ServeLoop()
-		return 0
+		return match httpsSrv.Serve() {
+			.Ok(_) => 0
+			.Err(e) => {
+				Println("lin-s3 HTTPS server error: " + e.ToString())
+				1
+			}
+		}
 	}
 
 	if wantsTlcp {
@@ -257,46 +226,39 @@ pub fun Main() -> I64 {
 		} else {
 			listen
 		}
-		let gmSrv = match lin_s3.S3TlcpServer.Bind(srv, tlsMgr, gmAddr) {
+		let gmSrv = match lin_s3.SmartS3Server.BindTlcp(srv, tlsMgr, gmAddr, ingressCfg) {
 			.Ok(s) => s
 			.Err(e) => {
 				Println("lin-s3 TLCP bind failed: " + e.ToString())
 				return 1
 			}
 		}
-		Println("lin-s3 v0.2.0 listening on tlcp://" + gmAddr + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2, TLCP=1.1)")
+		Println("lin-s3 v0.3.0 smart-http listening on tlcp://" + gmAddr + " (mode=" + mode +
+			", data=" + dataDir + ", RS=4+2, TLCP=1.1)")
 		if mode.ToAsciiLower() != "prod" {
 			Println("lin-s3 root access key: " + creds.0)
 		}
-		gmSrv.ServeLoop()
-		return 0
+		return match gmSrv.Serve() {
+			.Ok(_) => 0
+			.Err(e) => {
+				Println("lin-s3 TLCP server error: " + e.ToString())
+				1
+			}
+		}
 	}
 
-	let addr = match ParseListenAddr(listen) {
-		.Ok(a) => a
-		.Err(e) => {
-			Println("lin-s3 invalid --listen: " + e)
-			return 1
-		}
-	}
-	let httpOpts = http.ServerConfig{
-		readTimeout: time.Duration.FromSeconds(30)
-		writeTimeout: time.Duration.FromSeconds(30)
-		maxBodyBytes: lin_s3.MAX_OBJECT_BYTES
-		maxKeepAliveRequests: 10000
-	}
-	let httpSrv = match http.Server.Bind(addr, httpOpts) {
+	let httpSrv = match lin_s3.SmartS3Server.BindHttp(srv, listen, ingressCfg) {
 		.Ok(s) => s
 		.Err(e) => {
-			Println("lin-s3 bind failed: " + e.ToString())
+			Println("lin-s3 smart-http bind failed: " + e.ToString())
 			return 1
 		}
 	}
-	Println("lin-s3 v0.2.0 listening on http://" + listen + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2)")
+	Println("lin-s3 v0.3.0 smart-http listening on http://" + listen + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2)")
 	if mode.ToAsciiLower() != "prod" {
 		Println("lin-s3 root access key: " + creds.0)
 	}
-	match httpSrv.Serve(req => srv.HandleRequest(req)) {
+	match httpSrv.Serve() {
 		.Ok(_) => 0
 		.Err(e) => {
 			Println("lin-s3 server error: " + e.ToString())

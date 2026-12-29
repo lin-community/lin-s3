@@ -487,6 +487,8 @@ def S3TlsManager {
 	}
 
 	/// Validates and atomically installs/hot-swaps a GM/T 0024 dual-certificate `tlcp.TlcpServerConfig`.
+	/// Strictly enforces X.509 DER parsing and dual-certificate KeyUsage separation
+	/// (`digitalSignature` on signing cert; `keyEncipherment`/`dataEncipherment` on encryption cert).
 	pub fun InstallTlcpConfig(self, srvCfg: tlcp.TlcpServerConfig) -> Unit ! s3_core.S3Error {
 		if srvCfg.signCertDer.Len() == 0 || srvCfg.signKey.Len() != 32 ||
 				srvCfg.encCertDer.Len() == 0 || srvCfg.encKey.Len() != 32 {
@@ -500,6 +502,12 @@ def S3TlsManager {
 				"InvalidConfig",
 				"TLCP requireClientAuth requires at least one client CA certificate",
 			))
+		}
+		let dualChain: List[List[U8]] = [srvCfg.signCertDer, srvCfg.encCertDer]
+		let emptyCas: List[List[U8]] = []
+		match tlcp.VerifyDualCertChainAt(dualChain, emptyCas, "", 0, true, tlcp.TlcpLimits.Default()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "invalid TLCP dual-certificate bundle: " + e.ToString()))
 		}
 		var g = self.state.Write()
 		g.Get().epoch += 1

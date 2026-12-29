@@ -1,0 +1,993 @@
+//! Phase B-1 / B-2 (`v0.3`) loopback E2E tests for `lin-s3`:
+//! 1. `smart-http ^0.1.0` S3 ingress: PutObject / GetObject / HeadObject / Multipart Upload
+//!    (bounded streaming + chunked), `maxKeepAliveRequests = 0`, RFC 9112 smuggling defense,
+//!    413 bounded body enforcement, and zero-leak `RequestCtxPool` SigV4 `Authorization` zeroization.
+//! 2. RS(4+2) physical bit-rot + missing shard auto-healing over live `smart-http` loopback.
+//! 3. TLS 1.3 (+ mTLS) & real SM2 `tlcp ^0.1.4` dual-certificate listener mode (GCM + CBC + mTLS + KeyUsage).
+//! 4. Zero-CDN embedded S3 Console (`svg ^0.1.0`, `icons ^0.1.0`, `chart ^0.2.1`, strict CSP nonce, XSS-safe).
+
+@file:When(BuildTarget.IS_TEST)
+
+import asn1
+import gm
+import lin_s3.auth
+import lin_s3.storage
+import smart_http
+import std.fs
+import std.hash
+import std.http
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tlcp
+import tls
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03WriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! String {
+	var off: I64 = 0
+	for off < data.Len() {
+		match tcp.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err("zero tcp write")
+				}
+				off += n
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(.())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03FindHdrEnd(buf: Slice[U8]) -> I64 {
+	if buf.Len() < 4 {
+		return -1
+	}
+	var i: I64 = 0
+	let lim = buf.Len() - 3
+	for i < lim {
+		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03ParseRespContentLength(headStr: String) -> I64 {
+	let lines = auth.SplitByChar(headStr, b'\n')
+	for rawLine in lines {
+		let line = rawLine.Trim()
+		let lower = line.ToAsciiLower()
+		if lower.StartsWith("content-length:") {
+			let val = line.Slice(15, line.Len()).Trim()
+			return ParseFixedDigits(val, 0, val.Len()) ?? 0
+		}
+	}
+	0
+}
+
+/// Reads exactly one HTTP/1.1 response from a persistent keep-alive TCP socket, preserving
+/// any unread trailing bytes in `buf` for subsequent keep-alive responses.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03ReadOneHttpRespTcp(var tcp: net.TcpStream, buf: List[U8], isHead: Bool) -> String ! String {
+	tcp.SetReadTimeout(time.Duration.FromMillis(5000))
+	for {
+		let hdrEnd = V03FindHdrEnd(buf.AsSlice())
+		if hdrEnd >= 0 {
+			let headStr = String.FromBytes(buf.AsSlice()[0..hdrEnd])
+			let bodyLen = if isHead || headStr.StartsWith("HTTP/1.1 204") || headStr.StartsWith("HTTP/1.1 304") {
+				0
+			} else {
+				V03ParseRespContentLength(headStr)
+			}
+			let totalLen = hdrEnd + 4 + bodyLen
+			if buf.Len() >= totalLen {
+				let respStr = String.FromBytes(buf.AsSlice()[0..totalLen])
+				let rem = buf.Len() - totalLen
+				if rem <= 0 {
+					buf.Clear()
+				} else {
+					let next = List[U8].WithCapacity(rem)
+					next.AppendSlice(buf.AsSlice()[totalLen..buf.Len()])
+					buf.Clear()
+					buf.AppendSlice(next.AsSlice())
+				}
+				return .Ok(respStr)
+			}
+		}
+		match tcp.Read(buf, 8192) {
+			.Ok(n) => {
+				if n == 0 {
+					if buf.Len() > 0 {
+						let out = String.FromBytes(buf.AsSlice())
+						buf.Clear()
+						return .Ok(out)
+					}
+					return .Err("unexpected EOF reading HTTP response")
+				}
+			}
+			.Err(e) => return .Err("tcp read failed: " + e.message)
+		}
+	}
+	.Err("unreachable")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03ExtractEtag(resp: String) -> String {
+	let lines = auth.SplitByChar(resp, b'\n')
+	for raw in lines {
+		let l = raw.Trim()
+		if l.ToAsciiLower().StartsWith("etag:") {
+			return l.Slice(5, l.Len()).Trim()
+		}
+	}
+	""
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03BuildSignedReq(
+	method: String,
+	rawPath: String,
+	rawQuery: String,
+	host: String,
+	body: String,
+	ak: String,
+	sk: String,
+	nowUnix: I64,
+	keepAlive: Bool,
+) -> String {
+	let target = if rawQuery.Len() > 0 {
+		rawPath + "?" + rawQuery
+	} else {
+		rawPath
+	}
+	let hdrs = SignRequestV4(method, rawPath, rawQuery, host, body.Bytes(), ak, sk, "us-east-1", nowUnix)
+	let sb = StringBuilder.New()
+	sb.Append(method + " " + target + " HTTP/1.1\r\n")
+	for k, v in hdrs {
+		sb.Append(k + ": " + v + "\r\n")
+	}
+	if body.Len() > 0 || method == "PUT" || method == "POST" {
+		sb.Append("Content-Length: " + body.Len().ToString() + "\r\n")
+	}
+	if !keepAlive {
+		sb.Append("Connection: close\r\n")
+	}
+	sb.Append("\r\n")
+	sb.Append(body)
+	sb.Build()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03BuildSignedChunkedReq(
+	method: String,
+	rawPath: String,
+	rawQuery: String,
+	host: String,
+	chunks: List[String],
+	ak: String,
+	sk: String,
+	nowUnix: I64,
+) -> String {
+	let full = StringBuilder.New()
+	for c in chunks {
+		full.Append(c)
+	}
+	let fullBody = full.Build()
+	let target = if rawQuery.Len() > 0 {
+		rawPath + "?" + rawQuery
+	} else {
+		rawPath
+	}
+	let hdrs = SignRequestV4(method, rawPath, rawQuery, host, fullBody.Bytes(), ak, sk, "us-east-1", nowUnix)
+	let sb = StringBuilder.New()
+	sb.Append(method + " " + target + " HTTP/1.1\r\n")
+	for k, v in hdrs {
+		sb.Append(k + ": " + v + "\r\n")
+	}
+	sb.Append("Transfer-Encoding: chunked\r\n\r\n")
+	for c in chunks {
+		let hexBuf = List[U8].WithCapacity(8)
+		smart_http.AppendHexI64(hexBuf, c.Len())
+		sb.Append(String.FromBytes(hexBuf.AsSlice()))
+		sb.Append("\r\n")
+		sb.Append(c)
+		sb.Append("\r\n")
+	}
+	sb.Append("0\r\n\r\n")
+	sb.Build()
+}
+
+fun V03MakeSm2Key(seedByte: U8) -> gm.Sm2PrivateKey {
+	let raw = List[U8].WithCapacity(32)
+	var i: I64 = 0
+	for i < 31 {
+		raw.Push((i * 11 + seedByte as I64 & 0xFF) as U8)
+		i += 1
+	}
+	raw.Push(seedByte | 1u8)
+	match gm.Sm2PrivateKey.FromBytes(raw) {
+		.Ok(k) => k
+		.Err(e) => panic ("sm2 test key: " + e.ToString())
+	}
+}
+
+fun V03IssueSm2Cert(
+	subjectCn: String,
+	issuerCn: String,
+	serialByte: U8,
+	subjectPub: gm.Sm2PublicKey,
+	issuerPriv: gm.Sm2PrivateKey,
+	sans: List[String],
+	isCa: Bool,
+	keyUsage: I64,
+) -> List[U8] {
+	let spki = match tlcp.BuildSm2SpkiDer(subjectPub) {
+		.Ok(s) => s
+		.Err(e) => panic ("sm2 spki: " + e.ToString())
+	}
+	let serial: List[U8] = [0x02u8, serialByte]
+	match asn1.BuildSelfSignedCertDer(
+		subjectCn,
+		issuerCn,
+		serial.AsSlice(),
+		"240101000000Z",
+		"350101000000Z",
+		spki.AsSlice(),
+		asn1.OID_SM2_WITH_SM3,
+		sans,
+		isCa,
+		keyUsage,
+		(tbs: Slice[U8]) => {
+			let tbsList = List[U8].WithCapacity(tbs.Len())
+			tbsList.AppendSlice(tbs)
+			match gm.Sm2Sign(issuerPriv, gm.Sm2DefaultUserId(), tbsList) {
+				.Ok(sig) => .Ok(sig.ToDerBytes())
+				.Err(e) => .Err(e.ToString())
+			}
+		},
+	) {
+		.Ok(der) => der
+		.Err(e) => panic ("sm2 cert: " + e.ToString())
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun V03SendRawHttpOverTlcp(port: I64, cliCfg: tlcp.TlcpClientConfig, rawReq: String) -> String ! String {
+	var stream = match tlcp.TlcpClient.Connect("127.0.0.1", port, cliCfg) {
+		.Ok(s) => s
+		.Err(e) => return .Err(e.ToString())
+	}
+	defer {
+		stream.Close()
+	}
+	match stream.WriteAll(rawReq.Bytes()) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e.ToString())
+	}
+	let buf = List[U8].WithCapacity(2048)
+	for {
+		match stream.Read(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					break
+				}
+				buf.AppendSlice(chunk.AsSlice())
+			}
+			.Err(_) => break
+		}
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+// Placed FIRST per Spec 21 C19 to keep `--race` concurrent loopback runs clean.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV03SmartHttpConcurrentKeepAliveS3LoopbackRace(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let s3 = match S3Server.New(FastDevConfig(dir)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("S3Server.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		s3.Close()
+	}
+	t.Assert(s3.store.CreateBucket("race-bkt").IsOk())
+
+	let srv = match SmartS3Server.BindHttp(s3, "127.0.0.1:0", S3IngressConfig.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("SmartS3Server.BindHttp failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(srv.Start().IsOk())
+	defer {
+		srv.Shutdown()
+	}
+
+	let port = srv.Port()
+	let host = "127.0.0.1:" + port.ToString()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	let workers: I64 = 4
+	let doneCh = Channel[Bool].New(workers)
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		_ = spawn {
+			let addr = match net.SocketAddr.Parse(host) {
+				.Some(a) => a
+				.None => {
+					_ = doneCh.TrySend(false)
+					return
+				}
+			}
+			var cli = match net.TcpStream.Connect(addr) {
+				.Ok(c) => c
+				.Err(_) => {
+					_ = doneCh.TrySend(false)
+					return
+				}
+			}
+			let rx = List[U8].WithCapacity(2048)
+			var ok = true
+			var k: I64 = 0
+			for k < 2 {
+				let keyPath = "/race-bkt/w" + wid.ToString() + "-k" + k.ToString() + ".txt"
+				let payload = "worker-" + wid.ToString() + "-iter-" + k.ToString()
+				let putReq = V03BuildSignedReq("PUT", keyPath, "", host, payload, ak, sk, now, true)
+				match V03WriteAllTcp(var cli, putReq.Bytes()) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				match V03ReadOneHttpRespTcp(var cli, rx, false) {
+					.Ok(resp) => {
+						if !resp.StartsWith("HTTP/1.1 200") || !resp.Contains("Connection: keep-alive") {
+							ok = false
+							break
+						}
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				let getReq = V03BuildSignedReq("GET", keyPath, "", host, "", ak, sk, now, true)
+				match V03WriteAllTcp(var cli, getReq.Bytes()) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				match V03ReadOneHttpRespTcp(var cli, rx, false) {
+					.Ok(resp) => {
+						if !resp.StartsWith("HTTP/1.1 200") || !resp.Contains(payload) {
+							ok = false
+							break
+						}
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				k += 1
+			}
+			cli.Close()
+			_ = doneCh.TrySend(ok)
+		}
+		w += 1
+	}
+
+	var done: I64 = 0
+	for done < workers {
+		match doneCh.RecvTimeoutMs(10000) {
+			.Ok(ok) => t.Assert(ok, "concurrent smart-http S3 worker failed")
+			_ => t.Fail("concurrent smart-http S3 worker timed out")
+		}
+		done += 1
+	}
+	let st = srv.Stats()
+	t.Assert(st.poolReused >= 1, "RequestCtxPool must reuse contexts")
+	t.Assert(st.totalZeroizedBytes > 0, "RequestCtxPool must zeroize SigV4 Authorization headers")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV03SmartHttpS3CrudMultipartSelfHealSmugglingAndSigV4Zeroize(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let s3 = match S3Server.New(FastDevConfig(dir)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("S3Server.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		s3.Close()
+	}
+
+	let cfg = S3IngressConfig.Default()
+	t.Equal(cfg.maxKeepAliveRequests, 0)
+	let httpCfg = BuildS3HttpServerConfig(cfg)
+	t.Equal(httpCfg.maxKeepAliveRequests, 0)
+
+	let srv = match SmartS3Server.BindHttp(s3, "127.0.0.1:0", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("SmartS3Server.BindHttp failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(srv.Start().IsOk())
+	defer {
+		srv.Shutdown()
+	}
+
+	let host = "127.0.0.1:" + srv.Port().ToString()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	// 1. Persistent keep-alive connection: CreateBucket -> PutObject -> HeadObject -> GetObject
+	let addr = t.AssertSome(net.SocketAddr.Parse(host))
+	var cli = t.AssertOk(net.TcpStream.Connect(addr))
+	let rx = List[U8].WithCapacity(4096)
+
+	_ = t.AssertOk(V03WriteAllTcp(var cli, V03BuildSignedReq("PUT", "/smart-bkt", "", host, "", ak, sk, now, true).Bytes()))
+	let rBucket = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rBucket.StartsWith("HTTP/1.1 200"))
+	t.Assert(rBucket.Contains("Connection: keep-alive"))
+
+	let payload = "smart-http-v03-erasure-payload-0123456789abcdef"
+	let origSha = hash.Sha256Hex(payload.Bytes())
+	_ = t.AssertOk(V03WriteAllTcp(
+		var cli,
+		V03BuildSignedReq("PUT", "/smart-bkt/doc.txt", "", host, payload, ak, sk, now, true).Bytes(),
+	))
+	let rPut = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rPut.StartsWith("HTTP/1.1 200"))
+	t.Assert(rPut.Contains("Connection: keep-alive"))
+
+	// HEAD must preserve exact object Content-Length with empty body!
+	_ = t.AssertOk(V03WriteAllTcp(var cli, V03BuildSignedReq("HEAD", "/smart-bkt/doc.txt", "", host, "", ak, sk, now, true).Bytes()))
+	let rHead = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, true))
+	t.Assert(rHead.StartsWith("HTTP/1.1 200"))
+	t.Assert(rHead.Contains("Content-Length: " + payload.Len().ToString()))
+
+	// 2. Physical RS(4+2) fault injection: delete d0 + bit-flip d1, then GET over smart-http loopback -> auto-heals!
+	let p0 = s3.store.ShardPath(0, "smart-bkt", "doc.txt")
+	let p1 = s3.store.ShardPath(1, "smart-bkt", "doc.txt")
+	let metaBefore = t.AssertOk(s3.store.HeadObject("smart-bkt", "doc.txt"))
+	_ = fs.Remove(p0)
+	let d1Raw = t.AssertOk(fs.ReadBytes(p1))
+	d1Raw[0] = d1Raw[0] ^ 0xFFu8
+	_ = fs.WriteBytes(p1, d1Raw.AsSlice())
+
+	_ = t.AssertOk(V03WriteAllTcp(var cli, V03BuildSignedReq("GET", "/smart-bkt/doc.txt", "", host, "", ak, sk, now, true).Bytes()))
+	let rGet = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rGet.StartsWith("HTTP/1.1 200"))
+	t.Assert(rGet.Contains(payload))
+
+	// Both d0 and d1 must be physically healed back to exact SHA-256!
+	let d0Healed = t.AssertOk(fs.ReadBytes(p0))
+	let d1Healed = t.AssertOk(fs.ReadBytes(p1))
+	t.Equal(hash.Sha256Hex(d0Healed.AsSlice()), metaBefore.shardSha256[0])
+	t.Equal(hash.Sha256Hex(d1Healed.AsSlice()), metaBefore.shardSha256[1])
+	t.Equal(hash.Sha256Hex(payload.Bytes()), origSha)
+
+	// 3. SigV4 Authorization zeroization / zero-leak on the SAME keep-alive connection:
+	//    unauthenticated GET immediately following signed request MUST return 403 AccessDenied!
+	let unauthReq = "GET /smart-bkt/doc.txt HTTP/1.1\r\nHost: " + host + "\r\n\r\n"
+	_ = t.AssertOk(V03WriteAllTcp(var cli, unauthReq.Bytes()))
+	let rUnauth = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rUnauth.StartsWith("HTTP/1.1 403"))
+	t.Assert(rUnauth.Contains("AccessDenied"))
+
+	// 4. Bounded streaming 3-part Multipart Upload over smart-http (including chunked part 2!)
+	_ = t.AssertOk(V03WriteAllTcp(
+		var cli,
+		V03BuildSignedReq("POST", "/smart-bkt/stream.bin", "uploads=", host, "", ak, sk, now, true).Bytes(),
+	))
+	let rInit = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rInit.StartsWith("HTTP/1.1 200"))
+	let uStart = storage.FindSubstringIndex(rInit, "<UploadId>") + 10
+	let uEnd = storage.FindSubstringIndex(rInit, "</UploadId>")
+	let uploadId = rInit.Slice(uStart, uEnd)
+
+	_ = t.AssertOk(V03WriteAllTcp(var cli, V03BuildSignedReq(
+		"PUT",
+		"/smart-bkt/stream.bin",
+		"partNumber=1&uploadId=" + uploadId,
+		host,
+		"CHUNK-ONE|",
+		ak,
+		sk,
+		now,
+		true,
+	).Bytes()))
+	let rP1 = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rP1.StartsWith("HTTP/1.1 200"))
+
+	let chunkedP2 = V03BuildSignedChunkedReq(
+		"PUT",
+		"/smart-bkt/stream.bin",
+		"partNumber=2&uploadId=" + uploadId,
+		host,
+		["CHUNK-", "TWO-A|", "TWO-B|"],
+		ak,
+		sk,
+		now,
+	)
+	_ = t.AssertOk(V03WriteAllTcp(var cli, chunkedP2.Bytes()))
+	let rP2 = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rP2.StartsWith("HTTP/1.1 200"))
+
+	_ = t.AssertOk(V03WriteAllTcp(var cli, V03BuildSignedReq(
+		"PUT",
+		"/smart-bkt/stream.bin",
+		"partNumber=3&uploadId=" + uploadId,
+		host,
+		"CHUNK-THREE",
+		ak,
+		sk,
+		now,
+		true,
+	).Bytes()))
+	let rP3 = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rP3.StartsWith("HTTP/1.1 200"))
+
+	// Extract ETags from responses
+	let e1 = V03ExtractEtag(rP1)
+	let e2 = V03ExtractEtag(rP2)
+	let e3 = V03ExtractEtag(rP3)
+	t.Assert(e1.Len() > 0 && e2.Len() > 0 && e3.Len() > 0)
+
+	let compXml = "<CompleteMultipartUpload>" + "<Part><PartNumber>1</PartNumber><ETag>" + e1 +
+		"</ETag></Part>" + "<Part><PartNumber>2</PartNumber><ETag>" + e2 + "</ETag></Part>" +
+		"<Part><PartNumber>3</PartNumber><ETag>" + e3 + "</ETag></Part>" +
+		"</CompleteMultipartUpload>"
+	_ = t.AssertOk(V03WriteAllTcp(
+		var cli,
+		V03BuildSignedReq("POST", "/smart-bkt/stream.bin", "uploadId=" + uploadId, host, compXml, ak, sk, now, true).Bytes(),
+	))
+	let rComp = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rComp.StartsWith("HTTP/1.1 200"))
+
+	_ = t.AssertOk(V03WriteAllTcp(var cli, V03BuildSignedReq("GET", "/smart-bkt/stream.bin", "", host, "", ak, sk, now, false).Bytes()))
+	let rGetMulti = t.AssertOk(V03ReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rGetMulti.StartsWith("HTTP/1.1 200"))
+	t.Assert(rGetMulti.Contains("CHUNK-ONE|CHUNK-TWO-A|TWO-B|CHUNK-THREE"))
+	cli.Close()
+
+	let stats = srv.Stats()
+	t.Assert(stats.poolReused >= 1)
+	t.Assert(stats.totalZeroizedBytes > 0)
+	t.Assert(stats.streamedChunks >= 3)
+	t.Assert(stats.streamedBytes > 0)
+
+	// 5. Live RFC 9112 smuggling defense: CL + TE and duplicate Host rejected with 400 + Connection: close!
+	var smCli1 = t.AssertOk(net.TcpStream.Connect(addr))
+	let smRx1 = List[U8].WithCapacity(1024)
+	_ = t.AssertOk(V03WriteAllTcp(
+		var smCli1,
+		b"POST /smart-bkt/x HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+	))
+	let rSm1 = t.AssertOk(V03ReadOneHttpRespTcp(var smCli1, smRx1, false))
+	t.Assert(rSm1.StartsWith("HTTP/1.1 400"))
+	t.Assert(rSm1.Contains("Connection: close"))
+	smCli1.Close()
+
+	var smCli2 = t.AssertOk(net.TcpStream.Connect(addr))
+	let smRx2 = List[U8].WithCapacity(1024)
+	_ = t.AssertOk(V03WriteAllTcp(var smCli2, b"GET /healthz HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"))
+	let rSm2 = t.AssertOk(V03ReadOneHttpRespTcp(var smCli2, smRx2, false))
+	t.Assert(rSm2.StartsWith("HTTP/1.1 400"))
+	t.Assert(rSm2.Contains("Connection: close"))
+	smCli2.Close()
+
+	// 6. Bounded streaming body limit (413 Payload Too Large / EntityTooLarge)
+	var tightCfg = S3IngressConfig.Default()
+	tightCfg.maxBodyBytes = 64
+	tightCfg.maxBufferedBodyBytes = 64
+	let tightSrv = t.AssertOk(SmartS3Server.BindHttp(s3, "127.0.0.1:0", tightCfg))
+	t.Assert(tightSrv.Start().IsOk())
+	defer {
+		tightSrv.Shutdown()
+	}
+	let tightHost = "127.0.0.1:" + tightSrv.Port().ToString()
+	let tightAddr = t.AssertSome(net.SocketAddr.Parse(tightHost))
+	var bigCli = t.AssertOk(net.TcpStream.Connect(tightAddr))
+	let bigRx = List[U8].WithCapacity(1024)
+	_ = t.AssertOk(V03WriteAllTcp(
+		var bigCli,
+		("PUT /smart-bkt/too-big HTTP/1.1\r\nHost: " + tightHost + "\r\nContent-Length: 256\r\n\r\n").Bytes(),
+	))
+	let rBig = t.AssertOk(V03ReadOneHttpRespTcp(var bigCli, bigRx, false))
+	t.Assert(rBig.StartsWith("HTTP/1.1 413"))
+	bigCli.Close()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV03SmartHttpTls13MtlsAndSecureConsoleCookie(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let s3 = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer {
+		s3.Close()
+	}
+
+	let mgr = S3TlsManager.New()
+	// Fail-closed before installing TLS config
+	t.Assert(SmartS3Server.BindTls(s3, mgr, "127.0.0.1:0", S3IngressConfig.Default()).IsErr())
+
+	let caKp = t.AssertOk(tls.Ed25519GenerateKey())
+	let caDer = t.AssertOk(tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinS3 v0.3 Client CA",
+		caKp.publicKey,
+		"LinS3 v0.3 Client CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	))
+	let caPem = tls.EncodePemBlock("CERTIFICATE", caDer)
+
+	let clientKp = t.AssertOk(tls.Ed25519GenerateKey())
+	let clientDer = t.AssertOk(tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinS3 v0.3 Client CA",
+		clientKp.publicKey,
+		"smart-s3-client",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["smart-s3-client"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	))
+	let clientCertPem = tls.EncodePemBlock("CERTIFICATE", clientDer)
+	let clientKeyPem = t.AssertOk(tls.EncodeEd25519Pkcs8Pem(clientKp.seed))
+
+	let .(srvCfg, srvCertPem) = t.AssertOk(BuildSignedTlsConfig("localhost", caPem, true))
+	t.Assert(mgr.InstallTls13Config(srvCfg).IsOk())
+
+	let tlsSrv = t.AssertOk(SmartS3Server.BindTls(s3, mgr, "127.0.0.1:0", S3IngressConfig.Default()))
+	t.Equal(tlsSrv.ProtocolMode(), "tls1.3")
+	t.Assert(tlsSrv.Start().IsOk())
+	defer {
+		tlsSrv.Shutdown()
+	}
+
+	let port = tlsSrv.Port() as I64
+	let host = "127.0.0.1:" + port.ToString()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	var validCli = tls.TlsClientConfig.Default()
+	validCli.serverName = "localhost"
+	t.Assert(validCli.AddRootCaPem(srvCertPem).IsOk())
+	validCli.clientCertPem = clientCertPem
+	validCli.clientKeyPem = clientKeyPem
+
+	let rCreate = t.AssertOk(SendRawHttpOverTls(port, validCli, BuildRawSignedHttpReq("PUT", "/tls-smart", host, "", ak, sk, now)))
+	t.Assert(rCreate.StartsWith("HTTP/1.1 200"))
+
+	let rPut = t.AssertOk(SendRawHttpOverTls(
+		port,
+		validCli,
+		BuildRawSignedHttpReq("PUT", "/tls-smart/obj.bin", host, "smart-http-tls13-body", ak, sk, now),
+	))
+	t.Assert(rPut.StartsWith("HTTP/1.1 200"))
+
+	let rGet = t.AssertOk(SendRawHttpOverTls(port, validCli, BuildRawSignedHttpReq("GET", "/tls-smart/obj.bin", host, "", ak, sk, now)))
+	t.Assert(rGet.StartsWith("HTTP/1.1 200"))
+	t.Assert(rGet.Contains("smart-http-tls13-body"))
+
+	// Console login over smart-http TLS 1.3 MUST set `; Secure` cookie!
+	let loginBody = "username=" + ak + "&password=" + sk
+	let rawLogin = "POST /_console/login HTTP/1.1\r\nHost: " + host +
+		"\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: " +
+		loginBody.Len().ToString() + "\r\nConnection: close\r\n\r\n" + loginBody
+	let rLogin = t.AssertOk(SendRawHttpOverTls(port, validCli, rawLogin))
+	t.Assert(rLogin.StartsWith("HTTP/1.1 302"))
+	t.Assert(rLogin.Contains("; Secure"))
+	t.Assert(tlsSrv.PoolStats().totalZeroizedBytes > 0)
+
+	// Missing client cert MUST be rejected (fail-closed mTLS!)
+	var noCertCli = tls.TlsClientConfig.Default()
+	noCertCli.serverName = "localhost"
+	t.Assert(noCertCli.AddRootCaPem(srvCertPem).IsOk())
+	let noCertRes = SendRawHttpOverTls(
+		port,
+		noCertCli,
+		"GET /healthz HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n",
+	)
+	match noCertRes {
+		.Ok(s) => t.Assert(!s.StartsWith("HTTP/1.1 200"))
+		.Err(_) => {}
+	}
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestV03SmartHttpSm2TlcpDualCertAndMtlsLoopback(t: ^testing.Test) {
+	// 1. Build real SM2 Root CA + dual-cert Server (sign + enc) + dual-cert Client PKI
+	let caKey = V03MakeSm2Key(0x41u8)
+	let srvSignKey = V03MakeSm2Key(0x42u8)
+	let srvEncKey = V03MakeSm2Key(0x43u8)
+	let cliSignKey = V03MakeSm2Key(0x44u8)
+	let cliEncKey = V03MakeSm2Key(0x45u8)
+	let emptySans: List[String] = []
+	let srvSans: List[String] = ["gm.s3.local", "127.0.0.1"]
+	let cliSans: List[String] = ["gm-s3-client"]
+
+	let caCertDer = V03IssueSm2Cert(
+		"Lin-S3 SM2 Root CA",
+		"Lin-S3 SM2 Root CA",
+		0x10u8,
+		caKey.PublicKey(),
+		caKey,
+		emptySans,
+		true,
+		asn1.KEY_USAGE_KEY_CERT_SIGN | asn1.KEY_USAGE_CRL_SIGN,
+	)
+	let srvSignCertDer = V03IssueSm2Cert(
+		"gm.s3.local",
+		"Lin-S3 SM2 Root CA",
+		0x11u8,
+		srvSignKey.PublicKey(),
+		caKey,
+		srvSans,
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+	)
+	let srvEncCertDer = V03IssueSm2Cert(
+		"gm.s3.local",
+		"Lin-S3 SM2 Root CA",
+		0x12u8,
+		srvEncKey.PublicKey(),
+		caKey,
+		srvSans,
+		false,
+		asn1.KEY_USAGE_KEY_ENCIPHERMENT | asn1.KEY_USAGE_DATA_ENCIPHERMENT,
+	)
+	let cliSignCertDer = V03IssueSm2Cert(
+		"gm-s3-client",
+		"Lin-S3 SM2 Root CA",
+		0x13u8,
+		cliSignKey.PublicKey(),
+		caKey,
+		cliSans,
+		false,
+		asn1.KEY_USAGE_DIGITAL_SIGNATURE,
+	)
+	let cliEncCertDer = V03IssueSm2Cert(
+		"gm-s3-client",
+		"Lin-S3 SM2 Root CA",
+		0x14u8,
+		cliEncKey.PublicKey(),
+		caKey,
+		cliSans,
+		false,
+		asn1.KEY_USAGE_KEY_ENCIPHERMENT,
+	)
+
+	let dir = t.TempDir()
+	let s3 = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer {
+		s3.Close()
+	}
+
+	let mgr = S3TlsManager.New()
+	// Fail-closed: bind without active TLCP config rejected
+	t.Assert(SmartS3Server.BindTlcp(s3, mgr, "127.0.0.1:0", S3IngressConfig.Default()).IsErr())
+
+	// Fail-closed: swapped KeyUsage (encryption cert passed as signing cert) MUST be rejected!
+	let swappedCfg = tlcp.TlcpServerConfig{
+		signCertDer: srvEncCertDer
+		signKey: srvEncKey.ToBytes()
+		encCertDer: srvSignCertDer
+		encKey: srvSignKey.ToBytes()
+		suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+		requireClientAuth: false
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	t.Assert(mgr.InstallTlcpConfig(swappedCfg).IsErr())
+
+	// Install valid SM2 dual-cert TLCP mTLS config
+	let tlcpSrvCfg = tlcp.TlcpServerConfig{
+		signCertDer: srvSignCertDer
+		signKey: srvSignKey.ToBytes()
+		encCertDer: srvEncCertDer
+		encKey: srvEncKey.ToBytes()
+		clientCas: [caCertDer]
+		suites: [.EccSm4GcmSm3, .EccSm4CbcSm3]
+		requireClientAuth: true
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	t.Assert(mgr.InstallTlcpConfig(tlcpSrvCfg).IsOk())
+
+	let gmSrv = t.AssertOk(SmartS3Server.BindTlcp(s3, mgr, "127.0.0.1:0", S3IngressConfig.Default()))
+	t.Equal(gmSrv.ProtocolMode(), "tlcp1.1")
+	t.Assert(gmSrv.Start().IsOk())
+	defer {
+		gmSrv.Shutdown()
+	}
+
+	let port = gmSrv.Port() as I64
+	let host = "127.0.0.1:" + port.ToString()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	// 2. ECC_SM4_GCM_SM3 mTLS S3 bucket + PutObject + GetObject
+	let gcmCliCfg = tlcp.TlcpClientConfig{
+		serverName: "gm.s3.local"
+		rootCas: [caCertDer]
+		clientSignCertDer: cliSignCertDer
+		clientSignKey: cliSignKey.ToBytes()
+		clientEncCertDer: cliEncCertDer
+		clientEncKey: cliEncKey.ToBytes()
+		suites: [.EccSm4GcmSm3]
+		insecureSkipVerify: false
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	let rBkt = t.AssertOk(V03SendRawHttpOverTlcp(port, gcmCliCfg, BuildRawSignedHttpReq("PUT", "/gm-vault", host, "", ak, sk, now)))
+	t.Assert(rBkt.StartsWith("HTTP/1.1 200"))
+
+	let rPut = t.AssertOk(V03SendRawHttpOverTlcp(
+		port,
+		gcmCliCfg,
+		BuildRawSignedHttpReq("PUT", "/gm-vault/sm4.txt", host, "gm-tlcp-rs42-secret-object", ak, sk, now),
+	))
+	t.Assert(rPut.StartsWith("HTTP/1.1 200"))
+
+	// 3. ECC_SM4_CBC_SM3 mTLS S3 GetObject + Console Secure cookie
+	let cbcCliCfg = tlcp.TlcpClientConfig{
+		serverName: "gm.s3.local"
+		rootCas: [caCertDer]
+		clientSignCertDer: cliSignCertDer
+		clientSignKey: cliSignKey.ToBytes()
+		clientEncCertDer: cliEncCertDer
+		clientEncKey: cliEncKey.ToBytes()
+		suites: [.EccSm4CbcSm3]
+		insecureSkipVerify: false
+		readTimeoutMs: 10000
+		writeTimeoutMs: 10000
+	}
+	let rGet = t.AssertOk(V03SendRawHttpOverTlcp(port, cbcCliCfg, BuildRawSignedHttpReq("GET", "/gm-vault/sm4.txt", host, "", ak, sk, now)))
+	t.Assert(rGet.StartsWith("HTTP/1.1 200"))
+	t.Assert(rGet.Contains("gm-tlcp-rs42-secret-object"))
+
+	let loginBody = "username=" + ak + "&password=" + sk
+	let rawLogin = "POST /_console/login HTTP/1.1\r\nHost: " + host +
+		"\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: " +
+		loginBody.Len().ToString() + "\r\nConnection: close\r\n\r\n" + loginBody
+	let rLogin = t.AssertOk(V03SendRawHttpOverTlcp(port, cbcCliCfg, rawLogin))
+	t.Assert(rLogin.StartsWith("HTTP/1.1 302"))
+	t.Assert(rLogin.Contains("; Secure"))
+
+	// 4. Missing client certificate MUST fail TLCP mTLS handshake!
+	let noCertCfg = tlcp.TlcpClientConfig{
+		serverName: "gm.s3.local"
+		rootCas: [caCertDer]
+		suites: [.EccSm4GcmSm3]
+		insecureSkipVerify: false
+		readTimeoutMs: 5000
+		writeTimeoutMs: 5000
+	}
+	t.Assert(tlcp.TlcpClient.Connect("127.0.0.1", port, noCertCfg).IsErr())
+}
+
+@Test
+fun TestV03ConsoleZeroCdnCspNonceSvgIconsAndCharts(t: ^testing.Test) {
+	// 1. Verify `svg.SanitizeSvg` strips XSS/SSRF vectors (<script>, <foreignObject>, onload, javascript:, https://)
+	let hostileSvg = #"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" onload="alert(1)">"# +
+		"<script>alert('xss')</script>" +
+		#"<foreignObject><body onload="evil()"/></foreignObject>"# +
+		#"<a href="https://evil.example/ssrf"><path d="M2 2h20" onclick="steal()"/></a>"# +
+		#"<a xlink:href="javascript:alert(2)"><rect width="10" height="10"/></a></svg>"#
+	let cleanSvg = SanitizeConsoleSvg(hostileSvg)
+	t.Assert(cleanSvg.Contains("<svg"))
+	t.Assert(!cleanSvg.Contains("<script"))
+	t.Assert(!cleanSvg.Contains("foreignObject"))
+	t.Assert(!cleanSvg.Contains("onload"))
+	t.Assert(!cleanSvg.Contains("onclick"))
+	t.Assert(!cleanSvg.Contains("javascript:"))
+	t.Assert(!cleanSvg.Contains("evil.example"))
+
+	// 2. Verify `icons ^0.1.0` inline geometric icons
+	let driveIcon = RenderConsoleIconSvg("hard-drive", 16, "#0EA5E9")
+	let shieldIcon = RenderConsoleIconSvg("shield-check", 16, "#10B981")
+	t.Assert(driveIcon.Contains("<svg") && driveIcon.Contains("<path"))
+	t.Assert(shieldIcon.Contains("<svg") && shieldIcon.Contains("<path"))
+
+	// 3. Verify live S3 Console Overview page with inline `chart ^0.2.1` SVGs, strict CSP nonce, zero CDN, and XSS escaping
+	let dir = t.TempDir()
+	let srv = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer {
+		srv.Close()
+	}
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+	t.Equal(srv.HandleRequest(SignedReq("PUT", "/telemetry-bkt", "", "", ak, sk, now)).status, 200)
+	t.Equal(
+		srv.HandleRequest(SignedReq("PUT", "/telemetry-bkt/a<script>x</script>.txt", "", "hello-chart-bytes", ak, sk, now)).status,
+		200,
+	)
+
+	let loginResp = srv.HandleRequest(http.Request.New("POST", "/_console/login").WithBody("username=" + ak + "&password=" + sk))
+	t.Equal(loginResp.status, 302)
+	let setCookie = auth.LookupHeaderCI(loginResp.headers, "set-cookie") ?? ""
+	let cookiePair = auth.SplitByChar(setCookie, b';')[0]
+	let authHdrs: Map[String, String] = [:]
+	authHdrs.Set("Cookie", cookiePair)
+
+	let dash = srv.HandleRequest(http.Request{
+		method: "GET"
+		path: "/_console"
+		headers: authHdrs
+		body: ""
+	})
+	t.Equal(dash.status, 200)
+	let csp = auth.LookupHeaderCI(dash.headers, "content-security-policy") ?? ""
+	t.Assert(csp.Contains("default-src 'none'"))
+	t.Assert(csp.Contains("nonce-"))
+	t.Assert(!csp.Contains("unsafe-inline"))
+	t.Assert(!csp.Contains("unsafe-eval"))
+
+	// Zero CDN check
+	t.Assert(!dash.body.Contains("cdn.jsdelivr"))
+	t.Assert(!dash.body.Contains("unpkg.com"))
+	t.Assert(!dash.body.Contains("fonts.googleapis.com"))
+	t.Assert(!dash.body.Contains("cdnjs.cloudflare.com"))
+	t.Assert(!dash.body.Contains("<script"))
+
+	// Inline SVG charts & icons rendered cleanly
+	t.Assert(dash.body.Contains("<style nonce=\""))
+	t.Assert(dash.body.Contains("<svg"))
+	t.Assert(dash.body.Contains("RS(4+2) Disk Health (d0..d5)"))
+	t.Assert(dash.body.Contains("Erasure Coding &amp; Inventory") || dash.body.Contains("Erasure Coding"))
+	t.Assert(dash.body.Contains("S3 Throughput"))
+	t.Assert(dash.body.Contains("smart-http L7 Ingress"))
+
+	// Buckets page escapes XSS payload in object key via loom-ui!
+	let bktsPage = srv.HandleRequest(http.Request{
+		method: "GET"
+		path: "/_console/buckets?bucket=telemetry-bkt"
+		headers: authHdrs
+		body: ""
+	})
+	t.Equal(bktsPage.status, 200)
+	t.Assert(!bktsPage.body.Contains("<script>x</script>"))
+	t.Assert(bktsPage.body.Contains("&lt;script&gt;x&lt;/script&gt;"))
+}

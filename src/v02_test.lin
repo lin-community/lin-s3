@@ -1,0 +1,533 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.http
+import std.path
+import std.testing
+import std.time
+import storage_kit
+import tlcp
+import tls
+
+fun FastIamCfg(rootKey: String, rootPass: String, walKey: String) -> IamBootstrapConfig {
+	IamBootstrapConfig{
+		mode: "dev"
+		rootAccessKey: rootKey
+		rootPassword: rootPass
+		argon2MemoryKiB: 64u32
+		argon2Iterations: 1u32
+		walEncryptionKey: walKey
+	}
+}
+
+@Test
+fun TestIamWalPersistenceAndTamperRejection(t: ^testing.Test) {
+	// 1. Default root-key encrypted iam.wal persistence (create, disable, revoke)
+	let dir1 = t.TempDir()
+	let iam1 = match IamManager.New(dir1, FastIamCfg("ROOTV2", "RootPass123456!", "")) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("IamManager.New failed: " + e.ToString())
+			return
+		}
+	}
+	let kActive = match iam1.CreateAccessKey("ci-writer", .Write, ["app-bucket"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("CreateAccessKey active failed: " + e.ToString())
+			return
+		}
+	}
+	let kDisabled = match iam1.CreateAccessKey("paused-reader", .Read, ["*"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("CreateAccessKey disabled failed: " + e.ToString())
+			return
+		}
+	}
+	let kRevoked = match iam1.CreateAccessKey("temp-key", .Write, ["app-bucket"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("CreateAccessKey revoked failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(iam1.SetAccessKeyEnabled(kDisabled.accessKey, false).IsOk())
+	t.Assert(iam1.RevokeAccessKey(kRevoked.accessKey).IsOk())
+	iam1.Close()
+
+	// Verify iam.wal exists and NEVER contains plaintext secret keys!
+	let walPath1 = path.Path.New(dir1).Join("iam.wal").AsString()
+	t.Assert(fs.Exists(walPath1))
+	let rawWalStr1 = match fs.ReadBytes(walPath1) {
+		.Ok(b) => String.FromBytes(b.AsSlice())
+		.Err(e) => {
+			t.Fail("read iam.wal failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!rawWalStr1.Contains(kActive.secretKey))
+	t.Assert(!rawWalStr1.Contains(kDisabled.secretKey))
+	t.Assert(!rawWalStr1.Contains(kRevoked.secretKey))
+
+	// Reopen and verify exact state recovery (active exact secret, disabled stays disabled, revoked stays gone)
+	let iam1b = match IamManager.New(dir1, FastIamCfg("ROOTV2", "RootPass123456!", "")) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("reopen IamManager failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(iam1b.LookupActiveSecret(kActive.accessKey) ?? "", kActive.secretKey)
+	t.Assert(iam1b.AuthorizeBucket(kActive.accessKey, "app-bucket", "write"))
+	t.Assert(!iam1b.AuthorizeBucket(kActive.accessKey, "other-bucket", "read"))
+	t.Assert(iam1b.LookupActiveSecret(kDisabled.accessKey).IsNone())
+	t.Assert(iam1b.LookupActiveSecret(kRevoked.accessKey).IsNone())
+	var foundDisabled = false
+	var foundRevoked = false
+	for rec in iam1b.ListAccessKeys() {
+		if rec.accessKey == kDisabled.accessKey {
+			foundDisabled = true
+			t.Assert(!rec.enabled)
+		}
+		if rec.accessKey == kRevoked.accessKey {
+			foundRevoked = true
+		}
+	}
+	t.Assert(foundDisabled)
+	t.Assert(!foundRevoked)
+	iam1b.Close()
+
+	// 2. Append a valid-CRC32C frame trying to resurrect kRevoked -> MUST fail closed!
+	let walReopen = match storage_kit.WalWriter.Open(walPath1, MAX_WAL_RECORD_BYTES) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("WalWriter.Open failed: " + e.ToString())
+			return
+		}
+	}
+	let fakeCreate = EncodeIamCreateWalRecord(
+		DeriveIamWalKey("RootPass123456!", false).AsSlice(),
+		IAM_WAL_ENC_ROOT,
+		kRevoked,
+	)
+	match fakeCreate {
+		.Ok(line) => {
+			t.Assert(walReopen.Append(line.Bytes()).IsOk())
+			t.Assert(walReopen.Sync().IsOk())
+		}
+		.Err(e) => {
+			t.Fail("EncodeIamCreateWalRecord failed: " + e.ToString())
+			return
+		}
+	}
+	_ = walReopen.Close()
+	t.Assert(IamManager.New(dir1, FastIamCfg("ROOTV2", "RootPass123456!", "")).IsErr())
+
+	// 3. Explicit independent master key (LIN_S3_IAM_WAL_KEY) survives root password rotation
+	let dir2 = t.TempDir()
+	let envKey = "IndependentIamMasterKey!2026"
+	let iam2 = match IamManager.New(dir2, FastIamCfg("ROOTV2", "OldRootPassword123!", envKey)) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("IamManager.New env key failed: " + e.ToString())
+			return
+		}
+	}
+	let kEnv = match iam2.CreateAccessKey("env-key-user", .Read, ["logs"]) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("CreateAccessKey env failed: " + e.ToString())
+			return
+		}
+	}
+	iam2.Close()
+
+	// Missing env key or wrong env key MUST fail closed!
+	t.Assert(IamManager.New(dir2, FastIamCfg("ROOTV2", "OldRootPassword123!", "")).IsErr())
+	t.Assert(IamManager.New(dir2, FastIamCfg("ROOTV2", "OldRootPassword123!", "WrongMasterKey!")).IsErr())
+
+	// Rotating rootPassword while keeping envKey restores sub-key cleanly!
+	let iam2b = match IamManager.New(dir2, FastIamCfg("ROOTV2", "RotatedRootPassword999!", envKey)) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("reopen after root rotation failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(iam2b.LookupActiveSecret(kEnv.accessKey) ?? "", kEnv.secretKey)
+	iam2b.Close()
+
+	// 4. Corrupt single byte in iam.wal (CRC mismatch) -> MUST fail closed!
+	let walPath2 = path.Path.New(dir2).Join("iam.wal").AsString()
+	let raw2 = match fs.ReadBytes(walPath2) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("ReadBytes iam.wal failed: " + e.ToString())
+			return
+		}
+	}
+	raw2[raw2.Len() - 3] = raw2[raw2.Len() - 3] ^ 0xFFu8
+	t.Assert(fs.WriteBytes(walPath2, raw2.AsSlice()).IsOk())
+	t.Assert(IamManager.New(dir2, FastIamCfg("ROOTV2", "RotatedRootPassword999!", envKey)).IsErr())
+
+	// 5. Truncated tail in iam.wal -> MUST fail closed!
+	let truncated = List[U8].WithCapacity(raw2.Len() - 7)
+	truncated.AppendSlice(raw2.AsSlice()[0..raw2.Len() - 7])
+	t.Assert(fs.WriteBytes(walPath2, truncated.AsSlice()).IsOk())
+	t.Assert(IamManager.New(dir2, FastIamCfg("ROOTV2", "RotatedRootPassword999!", envKey)).IsErr())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun BuildSignedTlsConfig(
+	serverCn: String,
+	clientCaPem: String,
+	requireClientAuth: Bool,
+) -> struct(tls.TlsServerConfig, String) ! String {
+	var srvCfg = try tls.TlsServerConfig.SelfSignedEd25519(serverCn, [serverCn], ["127.0.0.1"])
+	srvCfg.requireClientAuth = requireClientAuth
+	srvCfg.clientRootCaPem = clientCaPem
+	srvCfg.alpnProtocols = ["http/1.1"]
+	let srvCertPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+	.Ok(.(srvCfg, srvCertPem))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun SendRawHttpOverTls(port: I64, cliCfg: tls.TlsClientConfig, rawReq: String) -> String ! String {
+	var stream = try tls.TlsClient.Connect("127.0.0.1", port, cliCfg)
+	defer {
+		stream.Close()
+	}
+	try stream.WriteString(rawReq)
+	let buf = List[U8].WithCapacity(2048)
+	for {
+		match stream.Read(4096) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					break
+				}
+				buf.AppendSlice(chunk.AsSlice())
+			}
+			.Err(_) => break
+		}
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun BuildRawSignedHttpReq(
+	method: String,
+	rawPath: String,
+	host: String,
+	body: String,
+	ak: String,
+	sk: String,
+	nowUnix: I64,
+) -> String {
+	let hdrs = SignRequestV4(method, rawPath, "", host, body.Bytes(), ak, sk, "us-east-1", nowUnix)
+	let sb = StringBuilder.New()
+	sb.Append(method + " " + rawPath + " HTTP/1.1\r\n")
+	for k, v in hdrs {
+		sb.Append(k + ": " + v + "\r\n")
+	}
+	sb.Append("Content-Length: " + body.Len().ToString() + "\r\n")
+	sb.Append("Connection: close\r\n\r\n")
+	sb.Append(body)
+	sb.Build()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestTls13MtlsS3ApiHotSwapAndSecureConsoleCookie(t: ^testing.Test) {
+	// 1. Fail-closed config checks (TLS & TLCP)
+	let mgr = S3TlsManager.New()
+	t.Assert(mgr.InstallTls13Pem("only-cert", "", false, "", []).IsErr())
+	t.Assert(mgr.InstallTls13Pem("bad-cert", "bad-key", false, "", []).IsErr())
+	t.Assert(mgr.InstallTlcpConfig(tlcp.TlcpServerConfig{}).IsErr())
+	t.Assert(mgr.InstallTlcpConfig(tlcp.TlcpServerConfig{
+		signCertDer: [1u8]
+		signKey: List[U8].WithCapacity(32)
+		encCertDer: [2u8]
+		encKey: List[U8].WithCapacity(32)
+		requireClientAuth: true
+	}).IsErr())
+
+	let dir = t.TempDir()
+	let s3 = match S3Server.New(FastDevConfig(dir)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("S3Server.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		s3.Close()
+	}
+	t.Assert(S3TlsServer.Bind(s3, mgr, "127.0.0.1:0").IsErr())
+	t.Assert(S3TlcpServer.Bind(s3, mgr, "127.0.0.1:0").IsErr())
+
+	// 2. Anti-smuggling HTTP/1.1 parser checks
+	t.Assert(ParseS3Http1Request(
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n".Bytes(),
+		1024,
+	).IsErr())
+	t.Assert(ParseS3Http1Request("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n".Bytes(), 1024).IsErr())
+	t.Assert(ParseS3Http1Request("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n".Bytes(), 1024).IsErr())
+	t.Assert(ParseS3Http1Request("GET / HTTP/1.1\r\nHost: a\r\n folded: yes\r\n\r\n".Bytes(), 1024).IsErr())
+	let chunkedOk = ParseS3Http1Request(
+		"PUT /b/k HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".Bytes(),
+		1024,
+	)
+	match chunkedOk {
+		.Ok(.Some(p)) => t.Equal(p.request.body, "hello")
+		_ => t.Fail("valid chunked request failed to parse")
+	}
+
+	// 3. Build client Root CA + CA-signed valid client cert + untrusted client cert
+	let caKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinS3 Test Client CA",
+		caKp.publicKey,
+		"LinS3 Test Client CA",
+		"20200101000000Z",
+		"20491231235959Z",
+		true,
+		[],
+		[],
+		33,
+		false,
+		false,
+		1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let caPem = tls.EncodePemBlock("CERTIFICATE", caDer)
+
+	let clientKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientDer = match tls.BuildSignedEd25519CertDer(
+		caKp,
+		"LinS3 Test Client CA",
+		clientKp.publicKey,
+		"s3-client-alpha",
+		"20200101000000Z",
+		"20491231235959Z",
+		false,
+		["s3-client-alpha"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let clientCertPem = tls.EncodePemBlock("CERTIFICATE", clientDer)
+	let clientKeyPem = match tls.EncodeEd25519Pkcs8Pem(clientKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let untrustedKp = match tls.Ed25519GenerateKey() {
+		.Ok(k) => k
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let untrustedDer = match tls.BuildSelfSignedEd25519CertDerWithExtensions(
+		untrustedKp,
+		"rogue-client",
+		["rogue-client"],
+		[],
+		1,
+		false,
+		true,
+		-1,
+	) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let untrustedCertPem = tls.EncodePemBlock("CERTIFICATE", untrustedDer)
+	let untrustedKeyPem = match tls.EncodeEd25519Pkcs8Pem(untrustedKp.seed) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let .(srvCfg1, srvCertPem1) = match BuildSignedTlsConfig("localhost", caPem, true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	// requireClientAuth without CA MUST fail closed!
+	var badMtls = srvCfg1
+	badMtls.clientRootCaPem = ""
+	t.Assert(mgr.InstallTls13Config(badMtls).IsErr())
+
+	t.Assert(mgr.InstallTls13Config(srvCfg1).IsOk())
+	t.Equal(mgr.Epoch(), 1)
+
+	let tlsSrv = match S3TlsServer.Bind(s3, mgr, "127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("S3TlsServer.Bind failed: " + e.ToString())
+			return
+		}
+	}
+	tlsSrv.StartBackground()
+	defer {
+		tlsSrv.Shutdown()
+	}
+	let port = tlsSrv.Port() as I64
+	let host = "127.0.0.1:" + port.ToString()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	var validCli = tls.TlsClientConfig.Default()
+	validCli.serverName = "localhost"
+	t.Assert(validCli.AddRootCaPem(srvCertPem1).IsOk())
+	validCli.clientCertPem = clientCertPem
+	validCli.clientKeyPem = clientKeyPem
+
+	// 4. Valid mTLS S3 PUT bucket + PUT object + GET object
+	let rCreate = match SendRawHttpOverTls(port, validCli, BuildRawSignedHttpReq("PUT", "/secure-bkt", host, "", ak, sk, now)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("mTLS PUT bucket failed: " + e)
+			return
+		}
+	}
+	t.Assert(rCreate.StartsWith("HTTP/1.1 200"))
+
+	let putBody = "encrypted-rs-object-payload-v02"
+	let rPut = match SendRawHttpOverTls(
+		port,
+		validCli,
+		BuildRawSignedHttpReq("PUT", "/secure-bkt/hello.txt", host, putBody, ak, sk, now),
+	) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("mTLS PUT object failed: " + e)
+			return
+		}
+	}
+	t.Assert(rPut.StartsWith("HTTP/1.1 200"))
+
+	let rGet = match SendRawHttpOverTls(port, validCli, BuildRawSignedHttpReq("GET", "/secure-bkt/hello.txt", host, "", ak, sk, now)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("mTLS GET object failed: " + e)
+			return
+		}
+	}
+	t.Assert(rGet.StartsWith("HTTP/1.1 200"))
+	t.Assert(rGet.Contains(putBody))
+
+	// 5. Console login over HTTPS MUST attach `; Secure` cookie; plain HandleRequest omits `; Secure`!
+	let loginBody = "username=" + ak + "&password=" + sk
+	let rawLogin = "POST /_console/login HTTP/1.1\r\nHost: " + host +
+		"\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: " +
+		loginBody.Len().ToString() + "\r\nConnection: close\r\n\r\n" + loginBody
+	let rLogin = match SendRawHttpOverTls(port, validCli, rawLogin) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("mTLS console login failed: " + e)
+			return
+		}
+	}
+	t.Assert(rLogin.StartsWith("HTTP/1.1 302"))
+	t.Assert(rLogin.Contains("HttpOnly"))
+	t.Assert(rLogin.Contains("SameSite=Strict"))
+	t.Assert(rLogin.Contains("; Secure"))
+
+	let plainLogin = s3.HandleRequest(http.Request.New("POST", "/_console/login").WithBody(loginBody))
+	let plainCookie = LookupHeaderCI(plainLogin.headers, "set-cookie") ?? ""
+	t.Assert(!plainCookie.Contains("Secure"))
+
+	// 6. Missing client cert & untrusted client cert MUST both be rejected by mTLS server!
+	var noCertCli = tls.TlsClientConfig.Default()
+	noCertCli.serverName = "localhost"
+	t.Assert(noCertCli.AddRootCaPem(srvCertPem1).IsOk())
+	let noCertRes = SendRawHttpOverTls(
+		port,
+		noCertCli,
+		"GET /healthz HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n",
+	)
+	match noCertRes {
+		.Ok(s) => t.Assert(!s.StartsWith("HTTP/1.1 200"))
+		.Err(_) => {}
+	}
+
+	var rogueCli = tls.TlsClientConfig.Default()
+	rogueCli.serverName = "localhost"
+	t.Assert(rogueCli.AddRootCaPem(srvCertPem1).IsOk())
+	rogueCli.clientCertPem = untrustedCertPem
+	rogueCli.clientKeyPem = untrustedKeyPem
+	let rogueRes = SendRawHttpOverTls(
+		port,
+		rogueCli,
+		"GET /healthz HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n",
+	)
+	match rogueRes {
+		.Ok(s) => t.Assert(!s.StartsWith("HTTP/1.1 200"))
+		.Err(_) => {}
+	}
+
+	// 7. Zero-downtime TLS certificate hot-swap!
+	let .(srvCfg2, srvCertPem2) = match BuildSignedTlsConfig("localhost", caPem, true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	t.Assert(mgr.InstallTls13Config(srvCfg2).IsOk())
+	t.Equal(mgr.Epoch(), 2)
+
+	var rotatedCli = tls.TlsClientConfig.Default()
+	rotatedCli.serverName = "localhost"
+	t.Assert(rotatedCli.AddRootCaPem(srvCertPem2).IsOk())
+	rotatedCli.clientCertPem = clientCertPem
+	rotatedCli.clientKeyPem = clientKeyPem
+	let rHealth = match SendRawHttpOverTls(port, rotatedCli, "GET /healthz HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("hot-swapped TLS healthz failed: " + e)
+			return
+		}
+	}
+	t.Assert(rHealth.StartsWith("HTTP/1.1 200"))
+	t.Assert(rHealth.Contains("ok"))
+}

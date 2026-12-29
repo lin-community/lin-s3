@@ -603,9 +603,22 @@ fun RenderHealAuditPage(srv: S3Server, sess: ConsoleSession, notice: String) -> 
 
 /// Dispatches all `/_console/*` Web Console requests with strict session + CSRF enforcement.
 pub fun HandleConsoleRequest(srv: S3Server, req: http.Request, rawPath: String, rawQuery: String) -> http.Response {
+	HandleConsoleRequestSecure(srv, req, rawPath, rawQuery, false)
+}
+
+/// Dispatches `/_console/*` Web Console requests; when `isSecure` is `true` (TLS 1.3 / TLCP),
+/// automatically appends the `Secure` attribute to `lin_s3_session` `Set-Cookie` headers.
+pub fun HandleConsoleRequestSecure(
+	srv: S3Server,
+	req: http.Request,
+	rawPath: String,
+	rawQuery: String,
+	isSecure: Bool,
+) -> http.Response {
 	let method = req.method.ToAsciiUpper()
 	let now = time.SystemTime.Now().UnixSeconds()
 	let host = LookupHeaderCI(req.headers, "host") ?? "127.0.0.1:9000"
+	let secureAttr = if isSecure { "; Secure" } else { "" }
 
 	// Public login routes
 	if rawPath == "/_console/login" {
@@ -622,7 +635,7 @@ pub fun HandleConsoleRequest(srv: S3Server, req: http.Request, rawPath: String, 
 					let resp = ConsoleRedirect("/_console")
 					resp.headers.Set(
 						"Set-Cookie",
-						"lin_s3_session=" + sess.sessionId + "; HttpOnly; SameSite=Strict; Path=/_console",
+						"lin_s3_session=" + sess.sessionId + "; HttpOnly; SameSite=Strict; Path=/_console" + secureAttr,
 					)
 					return resp
 				}
@@ -656,7 +669,10 @@ pub fun HandleConsoleRequest(srv: S3Server, req: http.Request, rawPath: String, 
 		if rawPath == "/_console/logout" {
 			srv.iam.LogoutSession(sess.sessionId)
 			let resp = ConsoleRedirect("/_console/login")
-			resp.headers.Set("Set-Cookie", "lin_s3_session=; HttpOnly; SameSite=Strict; Path=/_console; Max-Age=0")
+			resp.headers.Set(
+				"Set-Cookie",
+				"lin_s3_session=; HttpOnly; SameSite=Strict; Path=/_console; Max-Age=0" + secureAttr,
+			)
 			return resp
 		}
 		if rawPath == "/_console/buckets/create" {

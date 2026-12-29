@@ -1,0 +1,974 @@
+//! Native TLS 1.3 (+ optional mTLS) and GM/T 0024-2014 dual-certificate TLCP 1.1
+//! socket listeners for `S3Server`, featuring fail-closed certificate validation,
+//! zero-downtime certificate hot-swap snapshots, anti-smuggling HTTP/1.1 framing,
+//! and automatic `Secure` session cookies on `/_console`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import std.fs
+import std.http
+import std.net
+import std.strings
+import std.sync
+import std.time
+import tlcp
+import tls
+
+/// Maximum HTTP/1.1 request-line length accepted on TLS/TLCP sockets.
+pub const TLS_MAX_REQUEST_LINE_BYTES: I64 = 8192
+
+/// Maximum HTTP/1.1 header count accepted on TLS/TLCP sockets.
+pub const TLS_MAX_HEADERS: I64 = 64
+
+/// Maximum single HTTP/1.1 header line length accepted on TLS/TLCP sockets.
+pub const TLS_MAX_HEADER_LINE_BYTES: I64 = 8192
+
+/// Maximum sequential Keep-Alive requests served per TLS/TLCP connection.
+pub const TLS_MAX_KEEPALIVE_REQUESTS: I64 = 1000
+
+/// Parsed HTTP/1.1 request paired with Keep-Alive flag and consumed framing byte count.
+pub struct ParsedTlsHttp1 {
+	pub request: http.Request
+	pub keepAlive: Bool
+	pub consumedBytes: I64
+}
+
+@NoGC
+fun ContainsCtlOrCrLf(s: Slice[U8]) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s[i]
+		if b == 0u8 || b == b'\r' || b == b'\n' || (b < 0x20u8 && b != b'\t') || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun IsHttpTokenByte(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+		b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'#' || b == b'$' || b == b'%' ||
+		b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^' || b == b'`' || b == b'|' ||
+		b == b'~'
+}
+
+fun FindCrlfFrom(raw: Slice[U8], start: I64) -> I64 {
+	let n = raw.Len()
+	if start < 0 || n - start < 2 {
+		return -1
+	}
+	var i = start
+	let limit = n - 1
+	for i < limit {
+		if raw[i] == b'\r' && raw[i + 1] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun FindHeaderEnd(raw: Slice[U8]) -> I64 {
+	let n = raw.Len()
+	if n < 4 {
+		return -1
+	}
+	var i: I64 = 0
+	let limit = n - 3
+	for i < limit {
+		if raw[i] == b'\r' && raw[i + 1] == b'\n' && raw[i + 2] == b'\r' && raw[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun ParseStrictDecimalI64(s: String) -> ?I64 {
+	let n = s.Len()
+	if n == 0 || n > 15 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun ParseStrictHexI64(s: String) -> ?I64 {
+	let n = s.Len()
+	if n == 0 || n > 12 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		let d: I64 = if b >= b'0' && b <= b'9' {
+			(b - b'0') as I64
+		} else if b >= b'a' && b <= b'f' {
+			10 + (b - b'a') as I64
+		} else if b >= b'A' && b <= b'F' {
+			10 + (b - b'A') as I64
+		} else {
+			return .None
+		}
+		acc = (acc << 4) | d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Strict anti-smuggling HTTP/1.1 request parser for TLS/TLCP sockets.
+/// Rejects CTL/CRLF injection, obs-fold headers, duplicate `Host` or `Content-Length`,
+/// combined `Transfer-Encoding` + `Content-Length`, malformed chunked encoding, and
+/// bodies exceeding `maxBodyBytes`.
+pub fun ParseS3Http1Request(raw: Slice[U8], maxBodyBytes: I64) -> ?ParsedTlsHttp1 ! S3Error {
+	let hdrEnd = FindHeaderEnd(raw)
+	if hdrEnd < 0 {
+		if raw.Len() > TLS_MAX_REQUEST_LINE_BYTES + TLS_MAX_HEADERS * TLS_MAX_HEADER_LINE_BYTES {
+			return .Err(S3Error.BadRequest("InvalidRequest", "HTTP header block exceeds limit"))
+		}
+		return .Ok(.None)
+	}
+	let firstCrlf = FindCrlfFrom(raw, 0)
+	if firstCrlf < 0 || firstCrlf > TLS_MAX_REQUEST_LINE_BYTES {
+		return .Err(S3Error.BadRequest("InvalidRequest", "malformed or oversized HTTP request line"))
+	}
+	let reqLine = String.FromBytes(raw[0..firstCrlf])
+	if ContainsCtlOrCrLf(reqLine.Bytes()) {
+		return .Err(S3Error.BadRequest("InvalidRequest", "control character in HTTP request line"))
+	}
+	let sp1 = reqLine.IndexOf(" ") ?? -1
+	if sp1 <= 0 {
+		return .Err(S3Error.BadRequest("InvalidRequest", "malformed HTTP request line"))
+	}
+	let rest1 = reqLine.Slice(sp1 + 1, reqLine.Len())
+	let sp2Rel = rest1.IndexOf(" ") ?? -1
+	if sp2Rel <= 0 {
+		return .Err(S3Error.BadRequest("InvalidRequest", "malformed HTTP request line"))
+	}
+	let method = reqLine.Slice(0, sp1)
+	let target = rest1.Slice(0, sp2Rel)
+	let version = rest1.Slice(sp2Rel + 1, rest1.Len())
+	if version != "HTTP/1.1" && version != "HTTP/1.0" {
+		return .Err(S3Error.BadRequest("InvalidRequest", "unsupported HTTP version"))
+	}
+	var mi: I64 = 0
+	for mi < method.Len() {
+		if !IsHttpTokenByte(method.ByteAt(mi)) {
+			return .Err(S3Error.BadRequest("InvalidRequest", "invalid HTTP method token"))
+		}
+		mi += 1
+	}
+	if target.Len() == 0 || target.Contains(" ") || target.Contains("\t") {
+		return .Err(S3Error.BadRequest("InvalidRequest", "invalid HTTP request target"))
+	}
+
+	let headers: Map[String, String] = [:]
+	var hasHost = false
+	var hasContentLength = false
+	var contentLength: I64 = 0
+	var isChunked = false
+	var headerCount: I64 = 0
+	var keepAlive = version == "HTTP/1.1"
+
+	var pos = firstCrlf + 2
+	for pos < hdrEnd {
+		let lineEnd = FindCrlfFrom(raw, pos)
+		if lineEnd < 0 || lineEnd > hdrEnd {
+			return .Err(S3Error.BadRequest("InvalidRequest", "malformed HTTP header line"))
+		}
+		let lineLen = lineEnd - pos
+		if lineLen > TLS_MAX_HEADER_LINE_BYTES {
+			return .Err(S3Error.BadRequest("InvalidRequest", "HTTP header line exceeds limit"))
+		}
+		headerCount += 1
+		if headerCount > TLS_MAX_HEADERS {
+			return .Err(S3Error.BadRequest("InvalidRequest", "too many HTTP headers"))
+		}
+		let lineSlice = raw[pos..lineEnd]
+		if lineLen == 0 || lineSlice[0] == b' ' || lineSlice[0] == b'\t' {
+			return .Err(S3Error.BadRequest("InvalidRequest", "obs-fold HTTP header rejected"))
+		}
+		if ContainsCtlOrCrLf(lineSlice) {
+			return .Err(S3Error.BadRequest("InvalidRequest", "control character in HTTP header"))
+		}
+		let line = String.FromBytes(lineSlice)
+		let colon = line.IndexOf(":") ?? -1
+		if colon <= 0 {
+			return .Err(S3Error.BadRequest("InvalidRequest", "missing colon in HTTP header"))
+		}
+		let nameRaw = line.Slice(0, colon)
+		var ni: I64 = 0
+		for ni < nameRaw.Len() {
+			if !IsHttpTokenByte(nameRaw.ByteAt(ni)) {
+				return .Err(S3Error.BadRequest("InvalidRequest", "invalid HTTP header name"))
+			}
+			ni += 1
+		}
+		let lowerName = nameRaw.ToAsciiLower()
+		let val = line.Slice(colon + 1, line.Len()).Trim()
+
+		if lowerName == "host" {
+			if hasHost {
+				return .Err(S3Error.BadRequest("InvalidRequest", "duplicate Host header rejected"))
+			}
+			hasHost = true
+		} else if lowerName == "content-length" {
+			if hasContentLength || isChunked {
+				return .Err(S3Error.BadRequest("InvalidRequest", "conflicting Content-Length / Transfer-Encoding rejected"))
+			}
+			let parsedCl = ParseStrictDecimalI64(val) ?? -1
+			if parsedCl < 0 {
+				return .Err(S3Error.BadRequest("InvalidRequest", "invalid Content-Length"))
+			}
+			if parsedCl > maxBodyBytes {
+				return .Err(S3Error.New(413, "EntityTooLarge", "request body exceeds maxObjectBytes"))
+			}
+			hasContentLength = true
+			contentLength = parsedCl
+		} else if lowerName == "transfer-encoding" {
+			if hasContentLength || isChunked {
+				return .Err(S3Error.BadRequest("InvalidRequest", "conflicting Transfer-Encoding / Content-Length rejected"))
+			}
+			if val.ToAsciiLower() != "chunked" {
+				return .Err(S3Error.BadRequest("InvalidRequest", "unsupported Transfer-Encoding"))
+			}
+			isChunked = true
+		} else if lowerName == "connection" {
+			let lv = val.ToAsciiLower()
+			if lv.Contains("close") {
+				keepAlive = false
+			} else if lv.Contains("keep-alive") {
+				keepAlive = true
+			}
+		}
+
+		if let .Some(prev) = headers.Get(lowerName) {
+			headers.Set(lowerName, prev + ", " + val)
+		} else {
+			headers.Set(lowerName, val)
+		}
+		pos = lineEnd + 2
+	}
+
+	let bodyStart = hdrEnd + 4
+	if !isChunked {
+		if raw.Len() - bodyStart < contentLength {
+			return .Ok(.None)
+		}
+		let body = if contentLength > 0 {
+			String.FromBytes(raw[bodyStart..bodyStart + contentLength])
+		} else {
+			""
+		}
+		return .Ok(.Some(ParsedTlsHttp1{
+			request: http.Request{
+				method: method
+				path: target
+				headers: headers
+				body: body
+			}
+			keepAlive: keepAlive
+			consumedBytes: bodyStart + contentLength
+		}))
+	}
+
+	// Decode RFC 9112 chunked transfer encoding strictly within `maxBodyBytes`.
+	let decoded = List[U8].WithCapacity(256)
+	var cp = bodyStart
+	var chunks: I64 = 0
+	for {
+		chunks += 1
+		if chunks > 65536 {
+			return .Err(S3Error.BadRequest("InvalidRequest", "too many chunked segments"))
+		}
+		let szEnd = FindCrlfFrom(raw, cp)
+		if szEnd < 0 {
+			return .Ok(.None)
+		}
+		let szLine = String.FromBytes(raw[cp..szEnd])
+		let semi = szLine.IndexOf(";") ?? -1
+		let szHex = (if semi >= 0 {
+			szLine.Slice(0, semi)
+		} else {
+			szLine
+		}).Trim()
+		let chunkLen = ParseStrictHexI64(szHex) ?? -1
+		if chunkLen < 0 {
+			return .Err(S3Error.BadRequest("InvalidRequest", "invalid chunk size"))
+		}
+		if chunkLen > maxBodyBytes - decoded.Len() {
+			return .Err(S3Error.New(413, "EntityTooLarge", "chunked body exceeds maxObjectBytes"))
+		}
+		cp = szEnd + 2
+		if chunkLen == 0 {
+			// Skip optional trailers up to terminating CRLF.
+			for {
+				let trEnd = FindCrlfFrom(raw, cp)
+				if trEnd < 0 {
+					return .Ok(.None)
+				}
+				if trEnd == cp {
+					return .Ok(.Some(ParsedTlsHttp1{
+						request: http.Request{
+							method: method
+							path: target
+							headers: headers
+							body: String.FromBytes(decoded.AsSlice())
+						}
+						keepAlive: keepAlive
+						consumedBytes: trEnd + 2
+					}))
+				}
+				cp = trEnd + 2
+			}
+		}
+		if raw.Len() - cp < chunkLen + 2 {
+			return .Ok(.None)
+		}
+		decoded.AppendSlice(raw[cp..cp + chunkLen])
+		cp += chunkLen
+		if raw[cp] != b'\r' || raw[cp + 1] != b'\n' {
+			return .Err(S3Error.BadRequest("InvalidRequest", "missing CRLF after chunk payload"))
+		}
+		cp += 2
+	}
+	.Ok(.None)
+}
+
+/// Serializes an `http.Response` into HTTP/1.1 wire bytes, stripping CRLF/forbidden framing headers.
+pub fun SerializeS3Http1ResponseInto(dst: List[U8], resp: http.Response, keepAlive: Bool, headOnly: Bool) {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("HTTP/1.1 ")
+	sb.Append(resp.status.ToString())
+	sb.Append(" ")
+	sb.Append(if resp.statusText.Len() > 0 {
+		resp.statusText
+	} else {
+		ReasonText(resp.status)
+	})
+	sb.Append("\r\n")
+
+	var preservedContentLen = ""
+	for k, v in resp.headers {
+		let lk = k.ToAsciiLower()
+		if lk == "transfer-encoding" || lk == "connection" {
+			continue
+		}
+		if lk == "content-length" {
+			if headOnly {
+				preservedContentLen = v
+			}
+			continue
+		}
+		if ContainsCtlOrCrLf(k.Bytes()) || ContainsCtlOrCrLf(v.Bytes()) {
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+
+	let clStr = if headOnly && preservedContentLen.Len() > 0 {
+		preservedContentLen
+	} else {
+		resp.body.Len().ToString()
+	}
+	sb.Append("Content-Length: ")
+	sb.Append(clStr)
+	sb.Append("\r\nConnection: ")
+	sb.Append(if keepAlive { "keep-alive" } else { "close" })
+	sb.Append("\r\n\r\n")
+	dst.AppendSlice(sb.Build().Bytes())
+	if !headOnly && resp.body.Len() > 0 {
+		dst.AppendSlice(resp.body.Bytes())
+	}
+}
+
+struct TlsManagerState {
+	epoch: I64
+	activeTls13: ?tls.TlsServerConfig
+	activeTlcp: ?tlcp.TlcpServerConfig
+}
+
+/// Thread-safe certificate snapshot manager for zero-downtime TLS 1.3 (+mTLS)
+/// and GM/T 0024 dual-certificate TLCP 1.1 hot-swap.
+pub struct S3TlsManager {
+	state: sync.RwLock[TlsManagerState]
+}
+
+def S3TlsManager {
+	pub fun New() -> S3TlsManager {
+		S3TlsManager{
+			state: sync.RwLock[TlsManagerState].New(TlsManagerState{ epoch: 0; activeTls13: .None; activeTlcp: .None })
+		}
+	}
+
+	/// Validates and atomically installs a TLS 1.3 server config from PEM strings.
+	pub fun InstallTls13Pem(
+		self,
+		certPem: String,
+		keyPem: String,
+		requireClientAuth: Bool,
+		clientRootCaPem: String,
+		alpnProtocols: List[String],
+	) -> Unit ! S3Error {
+		if certPem.Len() == 0 || keyPem.Len() == 0 {
+			return .Err(S3Error.BadRequest("InvalidConfig", "TLS 1.3 certPem and keyPem must both be configured"))
+		}
+		var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(certPem, keyPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "invalid TLS 1.3 PEM credentials: " + e))
+		}
+		srvCfg.requireClientAuth = requireClientAuth
+		srvCfg.clientRootCaPem = clientRootCaPem
+		if alpnProtocols.Len() > 0 {
+			srvCfg.alpnProtocols = alpnProtocols
+		} else {
+			srvCfg.alpnProtocols = ["http/1.1"]
+		}
+		self.InstallTls13Config(srvCfg)
+	}
+
+	/// Validates and atomically installs/hot-swaps a `tls.TlsServerConfig`.
+	pub fun InstallTls13Config(self, srvCfg: tls.TlsServerConfig) -> Unit ! S3Error {
+		if srvCfg.certChainDer.Len() == 0 || srvCfg.ed25519Seed.Len() != 32 {
+			return .Err(S3Error.BadRequest("InvalidConfig", "TLS 1.3 config missing cert chain or 32-byte Ed25519 seed"))
+		}
+		match tls.ParseX509Der(srvCfg.certChainDer[0]) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "invalid TLS 1.3 leaf X.509 DER: " + e))
+		}
+		if srvCfg.requireClientAuth {
+			if srvCfg.clientRootCaPem.Len() == 0 {
+				return .Err(S3Error.BadRequest("InvalidConfig", "TLS 1.3 requireClientAuth requires non-empty clientRootCaPem"))
+			}
+			let cas = match tls.ParseX509PemBundle(srvCfg.clientRootCaPem) {
+				.Ok(cs) => cs
+				.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "invalid clientRootCaPem: " + e))
+			}
+			if cas.Len() == 0 {
+				return .Err(S3Error.BadRequest("InvalidConfig", "clientRootCaPem contains no certificates"))
+			}
+		}
+		var g = self.state.Write()
+		g.Get().epoch += 1
+		g.Get().activeTls13 = .Some(srvCfg)
+		g.Unlock()
+		.Ok(.())
+	}
+
+	/// Returns the active TLS 1.3 server config snapshot for new connections.
+	pub fun ActiveTls13Config(self) -> ?tls.TlsServerConfig {
+		var g = self.state.Read()
+		let c = g.Get().activeTls13
+		g.Unlock()
+		c
+	}
+
+	/// Validates and atomically installs/hot-swaps a GM/T 0024 dual-certificate `tlcp.TlcpServerConfig`.
+	pub fun InstallTlcpConfig(self, srvCfg: tlcp.TlcpServerConfig) -> Unit ! S3Error {
+		if srvCfg.signCertDer.Len() == 0 || srvCfg.signKey.Len() != 32 ||
+				srvCfg.encCertDer.Len() == 0 || srvCfg.encKey.Len() != 32 {
+			return .Err(S3Error.BadRequest(
+				"InvalidConfig",
+				"TLCP dual-cert config requires non-empty signing/encryption certs and 32-byte SM2 private keys",
+			))
+		}
+		if srvCfg.requireClientAuth && srvCfg.clientCas.Len() == 0 {
+			return .Err(S3Error.BadRequest("InvalidConfig", "TLCP requireClientAuth requires at least one client CA certificate"))
+		}
+		var g = self.state.Write()
+		g.Get().epoch += 1
+		g.Get().activeTlcp = .Some(srvCfg)
+		g.Unlock()
+		.Ok(.())
+	}
+
+	/// Returns the active TLCP 1.1 server config snapshot for new connections.
+	pub fun ActiveTlcpConfig(self) -> ?tlcp.TlcpServerConfig {
+		var g = self.state.Read()
+		let c = g.Get().activeTlcp
+		g.Unlock()
+		c
+	}
+
+	/// Returns the monotonically advancing configuration epoch.
+	pub fun Epoch(self) -> I64 {
+		var g = self.state.Read()
+		let ep = g.Get().epoch
+		g.Unlock()
+		ep
+	}
+}
+
+fun ReadCertDerOrPemFile(filePath: String) -> List[U8] ! S3Error {
+	let raw = match fs.ReadBytes(filePath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "cannot read certificate file " + filePath + ": " + e.ToString()))
+	}
+	if raw.Len() == 0 {
+		return .Err(S3Error.BadRequest("InvalidConfig", "certificate file is empty: " + filePath))
+	}
+	let asText = String.FromBytes(raw.AsSlice())
+	if asText.Contains("-----BEGIN ") {
+		let blocks = match tls.DecodePemBlocks(asText) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "invalid PEM in " + filePath + ": " + e))
+		}
+		for b in blocks {
+			if b.label == "CERTIFICATE" && b.der.Len() > 0 {
+				return .Ok(b.der)
+			}
+		}
+		return .Err(S3Error.BadRequest("InvalidConfig", "no CERTIFICATE block found in " + filePath))
+	}
+	.Ok(raw)
+}
+
+/// Loads and validates a TLS 1.3 (+ optional mTLS) server config from filesystem paths.
+pub fun LoadTls13ConfigFromFiles(
+	certPath: String,
+	keyPath: String,
+	clientCaPath: String,
+	requireClientAuth: Bool,
+) -> tls.TlsServerConfig ! S3Error {
+	if certPath.Len() == 0 || keyPath.Len() == 0 {
+		return .Err(S3Error.BadRequest("InvalidConfig", "both --tls-cert and --tls-key must be specified"))
+	}
+	let certPem = match fs.ReadBytes(certPath) {
+		.Ok(b) => String.FromBytes(b.AsSlice())
+		.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "cannot read --tls-cert: " + e.ToString()))
+	}
+	let keyPem = match fs.ReadBytes(keyPath) {
+		.Ok(b) => String.FromBytes(b.AsSlice())
+		.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "cannot read --tls-key: " + e.ToString()))
+	}
+	var clientCaPem = ""
+	if clientCaPath.Len() > 0 {
+		clientCaPem = match fs.ReadBytes(clientCaPath) {
+			.Ok(b) => String.FromBytes(b.AsSlice())
+			.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "cannot read --tls-client-ca: " + e.ToString()))
+		}
+	}
+	let effRequire = requireClientAuth || clientCaPath.Len() > 0
+	if effRequire && clientCaPem.Len() == 0 {
+		return .Err(S3Error.BadRequest("InvalidConfig", "mTLS requires --tls-client-ca"))
+	}
+	let tmpMgr = S3TlsManager.New()
+	try tmpMgr.InstallTls13Pem(certPem, keyPem, effRequire, clientCaPem, ["http/1.1"])
+	match tmpMgr.ActiveTls13Config() {
+		.Some(c) => .Ok(c)
+		.None => .Err(S3Error.Internal("TLS config load failed"))
+	}
+}
+
+/// Loads and validates a GM/T 0024 dual-certificate TLCP 1.1 server config from filesystem paths.
+/// Keys must be 32 raw SM2 private key scalar bytes; certificates may be DER or PEM.
+pub fun LoadTlcpConfigFromFiles(
+	signCertPath: String,
+	signKeyPath: String,
+	encCertPath: String,
+	encKeyPath: String,
+	clientCaPath: String,
+	requireClientAuth: Bool,
+) -> tlcp.TlcpServerConfig ! S3Error {
+	if signCertPath.Len() == 0 || signKeyPath.Len() == 0 || encCertPath.Len() == 0 || encKeyPath.Len() == 0 {
+		return .Err(S3Error.BadRequest(
+			"InvalidConfig",
+			"TLCP requires --tlcp-sign-cert, --tlcp-sign-key, --tlcp-enc-cert, and --tlcp-enc-key",
+		))
+	}
+	let signCertDer = try ReadCertDerOrPemFile(signCertPath)
+	let encCertDer = try ReadCertDerOrPemFile(encCertPath)
+	let signKey = match fs.ReadBytes(signKeyPath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "cannot read --tlcp-sign-key: " + e.ToString()))
+	}
+	let encKey = match fs.ReadBytes(encKeyPath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "cannot read --tlcp-enc-key: " + e.ToString()))
+	}
+	if signKey.Len() != 32 || encKey.Len() != 32 {
+		return .Err(S3Error.BadRequest("InvalidConfig", "TLCP SM2 private keys must be 32 raw bytes"))
+	}
+	let clientCas: List[List[U8]] = []
+	if clientCaPath.Len() > 0 {
+		clientCas.Push(try ReadCertDerOrPemFile(clientCaPath))
+	}
+	let effRequire = requireClientAuth || clientCaPath.Len() > 0
+	if effRequire && clientCas.Len() == 0 {
+		return .Err(S3Error.BadRequest("InvalidConfig", "TLCP mTLS requires --tlcp-client-ca"))
+	}
+	let cfg = tlcp.TlcpServerConfig{
+		signCertDer: signCertDer
+		signKey: signKey
+		encCertDer: encCertDer
+		encKey: encKey
+		requireClientAuth: effRequire
+		clientCas: clientCas
+	}
+	let tmpMgr = S3TlsManager.New()
+	try tmpMgr.InstallTlcpConfig(cfg)
+	match tmpMgr.ActiveTlcpConfig() {
+		.Some(c) => .Ok(c)
+		.None => .Err(S3Error.Internal("TLCP config load failed"))
+	}
+}
+
+/// Native TLS 1.3 (+ optional mTLS) HTTPS listener serving `S3Server`.
+pub struct S3TlsServer {
+	s3: S3Server
+	tlsMgr: S3TlsManager
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+}
+
+def S3TlsServer {
+	/// Binds `listenAddr` for HTTPS (TLS 1.3 + optional mTLS). Fails closed if `tlsMgr` has no active cert.
+	pub fun Bind(s3: S3Server, tlsMgr: S3TlsManager, listenAddr: String) -> S3TlsServer ! S3Error {
+		if tlsMgr.ActiveTls13Config().IsNone() {
+			return .Err(S3Error.BadRequest("InvalidConfig", "cannot bind S3TlsServer without an active TLS 1.3 certificate"))
+		}
+		let addr = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(S3Error.BadRequest("InvalidConfig", "invalid TLS listenAddr: " + listenAddr))
+		}
+		let ln = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(S3Error.Internal("TLS listen failed: " + e.ToString()))
+		}
+		let port = ln.Port()
+		.Ok(S3TlsServer{
+			s3: s3
+			tlsMgr: tlsMgr
+			listener: ln
+			boundPort: port
+			stopped: box atomic.Bool.New(false)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	pub fun ServeLoop(self) {
+		let ln = self.listener
+		for !(*self.stopped).Load() {
+			match ln.Accept() {
+				.Ok(tcp) => {
+					if (*self.stopped).Load() {
+						var c = tcp
+						c.Close()
+						break
+					}
+					let s3 = self.s3
+					let mgr = self.tlsMgr
+					_ = spawn { HandleS3Tls13Connection(s3, mgr, tcp) }
+				}
+				.Err(_) => {
+					if (*self.stopped).Load() {
+						break
+					}
+					time.SleepMillis(2)
+				}
+			}
+		}
+	}
+
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var ln = self.listener
+		ln.Close()
+	}
+}
+
+fun HandleS3Tls13Connection(s3: S3Server, tlsMgr: S3TlsManager, tcp0: net.TcpStream) {
+	let srvCfg = match tlsMgr.ActiveTls13Config() {
+		.Some(c) => c
+		.None => {
+			var t = tcp0
+			t.Close()
+			return
+		}
+	}
+	var tlsStream = match tls.TlsServer.Accept(tcp0, srvCfg) {
+		.Ok(s) => s
+		.Err(_) => {
+			var t = tcp0
+			t.Close()
+			return
+		}
+	}
+	defer tlsStream.Close()
+	tlsStream.SetReadTimeout(time.Duration.FromMillis(15000))
+	tlsStream.SetWriteTimeout(time.Duration.FromMillis(15000))
+
+	let peerClientCn = match tlsStream.PeerCert() {
+		.Some(c) => c.subjectCn
+		.None => ""
+	}
+	let maxRxBytes = TLS_MAX_REQUEST_LINE_BYTES + TLS_MAX_HEADERS * 256 + MAX_OBJECT_BYTES + 8192
+	let rxBuf = List[U8].WithCapacity(4096)
+	let txBuf = List[U8].WithCapacity(4096)
+	var handled: I64 = 0
+
+	for handled < TLS_MAX_KEEPALIVE_REQUESTS {
+		let parsedOpt = match ParseS3Http1Request(rxBuf.AsSlice(), MAX_OBJECT_BYTES) {
+			.Ok(opt) => opt
+			.Err(e) => {
+				txBuf.Clear()
+				SerializeS3Http1ResponseInto(txBuf, ErrorXmlResponse(e, "tls-parse"), false, false)
+				_ = tlsStream.WriteAll(txBuf)
+				return
+			}
+		}
+		match parsedOpt {
+			.Some(parsed) => {
+				let rem = rxBuf.Len() - parsed.consumedBytes
+				if rem <= 0 {
+					rxBuf.Clear()
+				} else {
+					let next = List[U8].WithCapacity(rem)
+					next.AppendSlice(rxBuf.AsSlice()[parsed.consumedBytes..rxBuf.Len()])
+					rxBuf.Clear()
+					rxBuf.AppendSlice(next.AsSlice())
+				}
+				let req = parsed.request
+				// Strip any untrusted client-spoofed identity header before stamping verified mTLS CN.
+				_ = req.headers.Delete("x-tls-client-cn")
+				if peerClientCn.Len() > 0 && !ContainsCtlOrCrLf(peerClientCn.Bytes()) {
+					req.headers.Set("x-tls-client-cn", peerClientCn)
+				}
+				let resp = s3.HandleRequestSecure(req, true)
+				let keepAlive = parsed.keepAlive && handled + 1 < TLS_MAX_KEEPALIVE_REQUESTS
+				txBuf.Clear()
+				SerializeS3Http1ResponseInto(txBuf, resp, keepAlive, req.method == "HEAD")
+				match tlsStream.WriteAll(txBuf) {
+					.Ok(_) => {}
+					.Err(_) => return
+				}
+				handled += 1
+				if !keepAlive {
+					return
+				}
+			}
+			.None => {
+				if rxBuf.Len() >= maxRxBytes {
+					txBuf.Clear()
+					SerializeS3Http1ResponseInto(
+						txBuf,
+						ErrorXmlResponse(
+							S3Error.New(413, "EntityTooLarge", "request exceeds buffer limit"),
+							"tls-limit",
+						),
+						false,
+						false,
+					)
+					_ = tlsStream.WriteAll(txBuf)
+					return
+				}
+				match tlsStream.Read(16384) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							return
+						}
+						rxBuf.AppendSlice(chunk.AsSlice())
+					}
+					.Err(_) => return
+				}
+			}
+		}
+	}
+}
+
+/// Native GM/T 0024-2014 dual-certificate TLCP 1.1 listener serving `S3Server`.
+pub struct S3TlcpServer {
+	s3: S3Server
+	tlsMgr: S3TlsManager
+	listener: net.TcpListener
+	boundPort: U16
+	stopped: ^atomic.Bool
+}
+
+def S3TlcpServer {
+	/// Binds `listenAddr` for TLCP 1.1 dual-cert termination. Fails closed if `tlsMgr` has no active TLCP config.
+	pub fun Bind(s3: S3Server, tlsMgr: S3TlsManager, listenAddr: String) -> S3TlcpServer ! S3Error {
+		if tlsMgr.ActiveTlcpConfig().IsNone() {
+			return .Err(S3Error.BadRequest("InvalidConfig", "cannot bind S3TlcpServer without an active TLCP dual-cert config"))
+		}
+		let addr = match net.SocketAddr.Parse(listenAddr) {
+			.Some(a) => a
+			.None => return .Err(S3Error.BadRequest("InvalidConfig", "invalid TLCP listenAddr: " + listenAddr))
+		}
+		let ln = match net.TcpListener.Listen(addr) {
+			.Ok(l) => l
+			.Err(e) => return .Err(S3Error.Internal("TLCP listen failed: " + e.ToString()))
+		}
+		let port = ln.Port()
+		.Ok(S3TlcpServer{
+			s3: s3
+			tlsMgr: tlsMgr
+			listener: ln
+			boundPort: port
+			stopped: box atomic.Bool.New(false)
+		})
+	}
+
+	pub fun Port(self) -> U16 {
+		self.boundPort
+	}
+
+	pub fun StartBackground(self) {
+		let srv = self
+		_ = spawn { srv.ServeLoop() }
+	}
+
+	pub fun ServeLoop(self) {
+		let ln = self.listener
+		for !(*self.stopped).Load() {
+			match ln.Accept() {
+				.Ok(tcp) => {
+					if (*self.stopped).Load() {
+						var c = tcp
+						c.Close()
+						break
+					}
+					let s3 = self.s3
+					let mgr = self.tlsMgr
+					_ = spawn { HandleS3TlcpConnection(s3, mgr, tcp) }
+				}
+				.Err(_) => {
+					if (*self.stopped).Load() {
+						break
+					}
+					time.SleepMillis(2)
+				}
+			}
+		}
+	}
+
+	pub fun Shutdown(self) {
+		(*self.stopped).Store(true)
+		var ln = self.listener
+		ln.Close()
+	}
+}
+
+fun HandleS3TlcpConnection(s3: S3Server, tlsMgr: S3TlsManager, tcp0: net.TcpStream) {
+	let srvCfg = match tlsMgr.ActiveTlcpConfig() {
+		.Some(c) => c
+		.None => {
+			var t = tcp0
+			t.Close()
+			return
+		}
+	}
+	var tlcpStream = match tlcp.TlcpServer.Accept(tcp0, srvCfg) {
+		.Ok(s) => s
+		.Err(_) => {
+			var t = tcp0
+			t.Close()
+			return
+		}
+	}
+	defer tlcpStream.Close()
+	tlcpStream.SetReadTimeout(time.Duration.FromMillis(15000))
+	tlcpStream.SetWriteTimeout(time.Duration.FromMillis(15000))
+
+	let peerClientCn = match tlcpStream.PeerSignCert() {
+		.Some(c) => c.subjectCn
+		.None => ""
+	}
+	let maxRxBytes = TLS_MAX_REQUEST_LINE_BYTES + TLS_MAX_HEADERS * 256 + MAX_OBJECT_BYTES + 8192
+	let rxBuf = List[U8].WithCapacity(4096)
+	let txBuf = List[U8].WithCapacity(4096)
+	var handled: I64 = 0
+
+	for handled < TLS_MAX_KEEPALIVE_REQUESTS {
+		let parsedOpt = match ParseS3Http1Request(rxBuf.AsSlice(), MAX_OBJECT_BYTES) {
+			.Ok(opt) => opt
+			.Err(e) => {
+				txBuf.Clear()
+				SerializeS3Http1ResponseInto(txBuf, ErrorXmlResponse(e, "tlcp-parse"), false, false)
+				_ = tlcpStream.WriteAll(txBuf.AsSlice())
+				return
+			}
+		}
+		match parsedOpt {
+			.Some(parsed) => {
+				let rem = rxBuf.Len() - parsed.consumedBytes
+				if rem <= 0 {
+					rxBuf.Clear()
+				} else {
+					let next = List[U8].WithCapacity(rem)
+					next.AppendSlice(rxBuf.AsSlice()[parsed.consumedBytes..rxBuf.Len()])
+					rxBuf.Clear()
+					rxBuf.AppendSlice(next.AsSlice())
+				}
+				let req = parsed.request
+				_ = req.headers.Delete("x-tls-client-cn")
+				if peerClientCn.Len() > 0 && !ContainsCtlOrCrLf(peerClientCn.Bytes()) {
+					req.headers.Set("x-tls-client-cn", peerClientCn)
+				}
+				let resp = s3.HandleRequestSecure(req, true)
+				let keepAlive = parsed.keepAlive && handled + 1 < TLS_MAX_KEEPALIVE_REQUESTS
+				txBuf.Clear()
+				SerializeS3Http1ResponseInto(txBuf, resp, keepAlive, req.method == "HEAD")
+				match tlcpStream.WriteAll(txBuf.AsSlice()) {
+					.Ok(_) => {}
+					.Err(_) => return
+				}
+				handled += 1
+				if !keepAlive {
+					return
+				}
+			}
+			.None => {
+				if rxBuf.Len() >= maxRxBytes {
+					txBuf.Clear()
+					SerializeS3Http1ResponseInto(
+						txBuf,
+						ErrorXmlResponse(
+							S3Error.New(413, "EntityTooLarge", "request exceeds buffer limit"),
+							"tlcp-limit",
+						),
+						false,
+						false,
+					)
+					_ = tlcpStream.WriteAll(txBuf.AsSlice())
+					return
+				}
+				match tlcpStream.Read(16384) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							return
+						}
+						rxBuf.AppendSlice(chunk.AsSlice())
+					}
+					.Err(_) => return
+				}
+			}
+		}
+	}
+}

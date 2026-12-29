@@ -1,4 +1,5 @@
-//! `lin-s3` CLI binary: pure-Lin S3-compatible object storage daemon (`k=4, m=2` RS + Web Console).
+//! `lin-s3` CLI binary: pure-Lin S3-compatible object storage daemon (`k=4, m=2` RS,
+//! native TLS 1.3 (+mTLS) & GM/T 0024 TLCP 1.1 termination, WAL-persisted IAM, and Web Console).
 
 import lin_s3
 import std.http
@@ -51,6 +52,11 @@ fun ParseListenAddr(raw: String) -> net.SocketAddr ! String {
 	.Ok(net.SocketAddr.New(ip, port as U16))
 }
 
+fun ParseBoolFlag(raw: String) -> Bool {
+	let v = raw.Trim().ToAsciiLower()
+	v == "1" || v == "true" || v == "yes"
+}
+
 pub fun Main() -> I64 {
 	var listen = os.LookupEnv("LIN_S3_LISTEN") ?? "127.0.0.1:9000"
 	var dataDir = os.LookupEnv("LIN_S3_DATA_DIR") ?? "./data"
@@ -59,6 +65,20 @@ pub fun Main() -> I64 {
 	let rootUser = os.LookupEnv("LIN_S3_ROOT_USER") ?? ""
 	let rootPass = os.LookupEnv("LIN_S3_ROOT_PASSWORD") ?? ""
 	let totpSecret = os.LookupEnv("LIN_S3_TOTP_SECRET") ?? ""
+	var iamWalKey = os.LookupEnv("LIN_S3_IAM_WAL_KEY") ?? ""
+
+	var tlsCert = os.LookupEnv("LIN_S3_TLS_CERT") ?? ""
+	var tlsKey = os.LookupEnv("LIN_S3_TLS_KEY") ?? ""
+	var tlsClientCa = os.LookupEnv("LIN_S3_TLS_CLIENT_CA") ?? ""
+	var tlsRequireClientAuth = ParseBoolFlag(os.LookupEnv("LIN_S3_TLS_REQUIRE_CLIENT_AUTH") ?? "")
+
+	var tlcpListen = os.LookupEnv("LIN_S3_TLCP_LISTEN") ?? ""
+	var tlcpSignCert = os.LookupEnv("LIN_S3_TLCP_SIGN_CERT") ?? ""
+	var tlcpSignKey = os.LookupEnv("LIN_S3_TLCP_SIGN_KEY") ?? ""
+	var tlcpEncCert = os.LookupEnv("LIN_S3_TLCP_ENC_CERT") ?? ""
+	var tlcpEncKey = os.LookupEnv("LIN_S3_TLCP_ENC_KEY") ?? ""
+	var tlcpClientCa = os.LookupEnv("LIN_S3_TLCP_CLIENT_CA") ?? ""
+	var tlcpRequireClientAuth = ParseBoolFlag(os.LookupEnv("LIN_S3_TLCP_REQUIRE_CLIENT_AUTH") ?? "")
 
 	let args = os.Args()
 	var i: I64 = 1
@@ -76,12 +96,103 @@ pub fun Main() -> I64 {
 		} else if a == "--region" && i + 1 < args.Len() {
 			region = args[i + 1]
 			i += 2
+		} else if a == "--iam-wal-key" && i + 1 < args.Len() {
+			iamWalKey = args[i + 1]
+			i += 2
+		} else if a == "--tls-cert" && i + 1 < args.Len() {
+			tlsCert = args[i + 1]
+			i += 2
+		} else if a == "--tls-key" && i + 1 < args.Len() {
+			tlsKey = args[i + 1]
+			i += 2
+		} else if a == "--tls-client-ca" && i + 1 < args.Len() {
+			tlsClientCa = args[i + 1]
+			i += 2
+		} else if a == "--tls-require-client-auth" {
+			tlsRequireClientAuth = true
+			i += 1
+		} else if a == "--tlcp-listen" && i + 1 < args.Len() {
+			tlcpListen = args[i + 1]
+			i += 2
+		} else if a == "--tlcp-sign-cert" && i + 1 < args.Len() {
+			tlcpSignCert = args[i + 1]
+			i += 2
+		} else if a == "--tlcp-sign-key" && i + 1 < args.Len() {
+			tlcpSignKey = args[i + 1]
+			i += 2
+		} else if a == "--tlcp-enc-cert" && i + 1 < args.Len() {
+			tlcpEncCert = args[i + 1]
+			i += 2
+		} else if a == "--tlcp-enc-key" && i + 1 < args.Len() {
+			tlcpEncKey = args[i + 1]
+			i += 2
+		} else if a == "--tlcp-client-ca" && i + 1 < args.Len() {
+			tlcpClientCa = args[i + 1]
+			i += 2
+		} else if a == "--tlcp-require-client-auth" {
+			tlcpRequireClientAuth = true
+			i += 1
 		} else if a == "--help" || a == "-h" {
-			Println("Usage: lin-s3 [--listen 127.0.0.1:9000] [--data-dir ./data] [--mode dev|prod] [--region us-east-1]")
+			Println("Usage: lin-s3 [--listen host:port] [--data-dir ./data] [--mode dev|prod] [--region us-east-1]")
+			Println("  IAM WAL:  [--iam-wal-key <secret>] (env: LIN_S3_IAM_WAL_KEY)")
+			Println("  TLS 1.3:  [--tls-cert pem] [--tls-key pem] [--tls-client-ca pem] [--tls-require-client-auth]")
+			Println("  TLCP 1.1: [--tlcp-listen host:port] [--tlcp-sign-cert der|pem] [--tlcp-sign-key raw32]")
+			Println("            [--tlcp-enc-cert der|pem] [--tlcp-enc-key raw32] [--tlcp-client-ca der|pem] [--tlcp-require-client-auth]")
 			return 0
 		} else {
 			i += 1
 		}
+	}
+
+	let wantsTls = tlsCert.Len() > 0 || tlsKey.Len() > 0 || tlsClientCa.Len() > 0 || tlsRequireClientAuth
+	let wantsTlcp = tlcpSignCert.Len() > 0 || tlcpSignKey.Len() > 0 || tlcpEncCert.Len() > 0 ||
+		tlcpEncKey.Len() > 0 || tlcpClientCa.Len() > 0 || tlcpRequireClientAuth ||
+		tlcpListen.Len() > 0
+
+	// Validate TLS/TLCP configuration fail-closed BEFORE mutating or opening storage.
+	let tlsMgr = lin_s3.S3TlsManager.New()
+	if wantsTls {
+		let tlsCfg = match lin_s3.LoadTls13ConfigFromFiles(tlsCert, tlsKey, tlsClientCa, tlsRequireClientAuth) {
+			.Ok(c) => c
+			.Err(e) => {
+				Println("lin-s3 invalid TLS configuration: " + e.ToString())
+				return 1
+			}
+		}
+		match tlsMgr.InstallTls13Config(tlsCfg) {
+			.Ok(_) => {}
+			.Err(e) => {
+				Println("lin-s3 TLS install failed: " + e.ToString())
+				return 1
+			}
+		}
+	}
+	if wantsTlcp {
+		let tlcpCfg = match lin_s3.LoadTlcpConfigFromFiles(
+			tlcpSignCert,
+			tlcpSignKey,
+			tlcpEncCert,
+			tlcpEncKey,
+			tlcpClientCa,
+			tlcpRequireClientAuth,
+		) {
+			.Ok(c) => c
+			.Err(e) => {
+				Println("lin-s3 invalid TLCP configuration: " + e.ToString())
+				return 1
+			}
+		}
+		match tlsMgr.InstallTlcpConfig(tlcpCfg) {
+			.Ok(_) => {}
+			.Err(e) => {
+				Println("lin-s3 TLCP install failed: " + e.ToString())
+				return 1
+			}
+		}
+	}
+	if wantsTls && wantsTlcp && tlcpListen.Len() == 0 {
+		Println("lin-s3 invalid configuration: enabling both TLS 1.3 and TLCP requires --tlcp-listen")
+		return 1
 	}
 
 	let cfg = lin_s3.S3ServerConfig{
@@ -92,6 +203,7 @@ pub fun Main() -> I64 {
 			rootAccessKey: rootUser
 			rootPassword: rootPass
 			totpSecretBase32: totpSecret
+			walEncryptionKey: iamWalKey
 		}
 	}
 	let srv = match lin_s3.S3Server.New(cfg) {
@@ -103,6 +215,61 @@ pub fun Main() -> I64 {
 	}
 	defer {
 		srv.Close()
+	}
+
+	let creds = srv.iam.RootCredentials()
+	if wantsTls {
+		let httpsSrv = match lin_s3.S3TlsServer.Bind(srv, tlsMgr, listen) {
+			.Ok(s) => s
+			.Err(e) => {
+				Println("lin-s3 HTTPS bind failed: " + e.ToString())
+				return 1
+			}
+		}
+		if wantsTlcp {
+			let gmSrv = match lin_s3.S3TlcpServer.Bind(srv, tlsMgr, tlcpListen) {
+				.Ok(s) => s
+				.Err(e) => {
+					Println("lin-s3 TLCP bind failed: " + e.ToString())
+					return 1
+				}
+			}
+			gmSrv.StartBackground()
+			Println("lin-s3 v0.2.0 TLCP 1.1 listening on tlcp://" + tlcpListen)
+		}
+		let mtlsTag = if tlsRequireClientAuth || tlsClientCa.Len() > 0 {
+			", mTLS=on"
+		} else {
+			""
+		}
+		Println("lin-s3 v0.2.0 listening on https://" + listen + " (mode=" + mode + ", data=" +
+			dataDir + ", RS=4+2, TLS=1.3" + mtlsTag + ")")
+		if mode.ToAsciiLower() != "prod" {
+			Println("lin-s3 root access key: " + creds.0)
+		}
+		httpsSrv.ServeLoop()
+		return 0
+	}
+
+	if wantsTlcp {
+		let gmAddr = if tlcpListen.Len() > 0 {
+			tlcpListen
+		} else {
+			listen
+		}
+		let gmSrv = match lin_s3.S3TlcpServer.Bind(srv, tlsMgr, gmAddr) {
+			.Ok(s) => s
+			.Err(e) => {
+				Println("lin-s3 TLCP bind failed: " + e.ToString())
+				return 1
+			}
+		}
+		Println("lin-s3 v0.2.0 listening on tlcp://" + gmAddr + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2, TLCP=1.1)")
+		if mode.ToAsciiLower() != "prod" {
+			Println("lin-s3 root access key: " + creds.0)
+		}
+		gmSrv.ServeLoop()
+		return 0
 	}
 
 	let addr = match ParseListenAddr(listen) {
@@ -125,8 +292,7 @@ pub fun Main() -> I64 {
 			return 1
 		}
 	}
-	let creds = srv.iam.RootCredentials()
-	Println("lin-s3 v0.1.0 listening on http://" + listen + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2)")
+	Println("lin-s3 v0.2.0 listening on http://" + listen + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2)")
 	if mode.ToAsciiLower() != "prod" {
 		Println("lin-s3 root access key: " + creds.0)
 	}

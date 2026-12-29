@@ -13,7 +13,7 @@ import tlcp
 import tls
 
 // --- core ---
-pub type S3Error = s3_core.S3Error
+pub alias S3Error = s3_core.S3Error
 
 pub fun ReasonText(status: I64) -> String {
 	s3_core.ReasonText(status)
@@ -52,14 +52,14 @@ pub fun ParseFixedDigits(s: String, start: I64, len: I64) -> ?I64 {
 }
 
 // --- storage ---
-pub type ObjectMeta = storage.ObjectMeta
-pub type BucketMeta = storage.BucketMeta
-pub type ObjectReadResult = storage.ObjectReadResult
-pub type ListObjectsResult = storage.ListObjectsResult
-pub type DiskStatus = storage.DiskStatus
-pub type HealReport = storage.HealReport
-pub type PutObjectOptions = storage.PutObjectOptions
-pub type ErasureStore = storage.ErasureStore
+pub alias ObjectMeta = storage.ObjectMeta
+pub alias BucketMeta = storage.BucketMeta
+pub alias ObjectReadResult = storage.ObjectReadResult
+pub alias ListObjectsResult = storage.ListObjectsResult
+pub alias DiskStatus = storage.DiskStatus
+pub alias HealReport = storage.HealReport
+pub alias PutObjectOptions = storage.PutObjectOptions
+pub alias ErasureStore = storage.ErasureStore
 pub const RS_DATA_SHARDS: I64 = storage.RS_DATA_SHARDS
 pub const RS_PARITY_SHARDS: I64 = storage.RS_PARITY_SHARDS
 pub const RS_TOTAL_SHARDS: I64 = storage.RS_TOTAL_SHARDS
@@ -74,10 +74,10 @@ pub fun FindSubstringIndex(haystack: String, needle: String) -> I64 {
 	storage.FindSubstringIndex(haystack, needle)
 }
 
-pub type UploadedPart = storage.UploadedPart
-pub type CompletedPartSpec = storage.CompletedPartSpec
-pub type MultipartUpload = storage.MultipartUpload
-pub type MultipartManager = storage.MultipartManager
+pub alias UploadedPart = storage.UploadedPart
+pub alias CompletedPartSpec = storage.CompletedPartSpec
+pub alias MultipartUpload = storage.MultipartUpload
+pub alias MultipartManager = storage.MultipartManager
 
 pub fun NormalizeEtagToken(raw: String) -> String {
 	storage.NormalizeEtagToken(raw)
@@ -88,7 +88,7 @@ pub fun ParseCompleteMultipartXml(body: String) -> List[storage.CompletedPartSpe
 }
 
 // --- auth ---
-pub type SigV4AuthResult = auth.SigV4AuthResult
+pub alias SigV4AuthResult = auth.SigV4AuthResult
 pub const SIGV4_MAX_SKEW_SEC: I64 = auth.SIGV4_MAX_SKEW_SEC
 pub const SIGV4_MAX_PRESIGN_EXPIRES_SEC: I64 = auth.SIGV4_MAX_PRESIGN_EXPIRES_SEC
 
@@ -198,13 +198,13 @@ pub fun PresignPathV4(
 	auth.PresignPathV4(method, rawPath, host, accessKey, secretKey, region, nowUnix, expiresSec)
 }
 
-pub type IamRole = auth.IamRole
-pub type BucketVisibility = auth.BucketVisibility
-pub type AccessKeyRecord = auth.AccessKeyRecord
-pub type ConsoleSession = auth.ConsoleSession
-pub type AuditEvent = auth.AuditEvent
-pub type IamBootstrapConfig = auth.IamBootstrapConfig
-pub type IamManager = auth.IamManager
+pub alias IamRole = auth.IamRole
+pub alias BucketVisibility = auth.BucketVisibility
+pub alias AccessKeyRecord = auth.AccessKeyRecord
+pub alias ConsoleSession = auth.ConsoleSession
+pub alias AuditEvent = auth.AuditEvent
+pub alias IamBootstrapConfig = auth.IamBootstrapConfig
+pub alias IamManager = auth.IamManager
 pub const MAX_WAL_RECORD_BYTES: I64 = auth.MAX_WAL_RECORD_BYTES
 pub const MAX_CONSOLE_SESSIONS: I64 = auth.MAX_CONSOLE_SESSIONS
 pub const IAM_WAL_ENC_ROOT: String = auth.IAM_WAL_ENC_ROOT
@@ -226,8 +226,8 @@ pub fun RandomHex(byteLen: I64) -> String ! s3_core.S3Error {
 }
 
 // --- console ---
-pub type ConsoleTelemetry = console.ConsoleTelemetry
-pub type ConsoleContext = console.ConsoleContext
+pub alias ConsoleTelemetry = console.ConsoleTelemetry
+pub alias ConsoleContext = console.ConsoleContext
 
 pub fun SanitizeConsoleSvg(rawSvg: String) -> String {
 	console.SanitizeConsoleSvg(rawSvg)
@@ -269,10 +269,10 @@ pub fun HandleConsoleRequestSecure(
 }
 
 // --- api ---
-pub type S3ServerConfig = api.S3ServerConfig
-pub type S3Metrics = api.S3Metrics
-pub type S3Server = api.S3Server
-pub type ByteRange = api.ByteRange
+pub alias S3ServerConfig = api.S3ServerConfig
+pub alias S3Metrics = api.S3Metrics
+pub alias S3Server = api.S3Server
+pub alias ByteRange = api.ByteRange
 
 pub fun ParseHttpByteRange(rangeHeader: String, totalSize: I64) -> api.ByteRange ! s3_core.S3Error {
 	api.ParseHttpByteRange(rangeHeader, totalSize)
@@ -299,10 +299,14 @@ pub fun ErrorXmlResponse(err: s3_core.S3Error, requestId: String) -> http.Respon
 }
 
 // --- tls ---
-pub type ParsedTlsHttp1 = s3_tls.ParsedTlsHttp1
-pub type S3TlsManager = s3_tls.S3TlsManager
-pub type S3TlsServer = s3_tls.S3TlsServer
-pub type S3TlcpServer = s3_tls.S3TlcpServer
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias ParsedTlsHttp1 = s3_tls.ParsedTlsHttp1
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias S3TlsManager = s3_tls.S3TlsManager
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias S3TlsServer = s3_tls.S3TlsServer
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias S3TlcpServer = s3_tls.S3TlcpServer
 pub const TLS_MAX_REQUEST_LINE_BYTES: I64 = s3_tls.TLS_MAX_REQUEST_LINE_BYTES
 pub const TLS_MAX_HEADERS: I64 = s3_tls.TLS_MAX_HEADERS
 pub const TLS_MAX_HEADER_LINE_BYTES: I64 = s3_tls.TLS_MAX_HEADER_LINE_BYTES
@@ -337,12 +341,12 @@ pub fun LoadTlcpConfigFromFiles(
 }
 
 // --- ingress (smart-http v0.3) ---
-pub type S3IngressConfig = ingress.S3IngressConfig
-pub type S3IngressStats = ingress.S3IngressStats
-pub type SmartS3Handler = ingress.SmartS3Handler
-pub type S3StreamUploadDispatcher = ingress.S3StreamUploadDispatcher
+pub alias S3IngressConfig = ingress.S3IngressConfig
+pub alias S3IngressStats = ingress.S3IngressStats
+pub alias SmartS3Handler = ingress.SmartS3Handler
+pub alias S3StreamUploadDispatcher = ingress.S3StreamUploadDispatcher
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub type SmartS3Server = ingress.SmartS3Server
+pub alias SmartS3Server = ingress.SmartS3Server
 
 pub fun BuildS3HttpLimits(cfg: ingress.S3IngressConfig) -> smart_http.HttpLimits {
 	ingress.BuildS3HttpLimits(cfg)

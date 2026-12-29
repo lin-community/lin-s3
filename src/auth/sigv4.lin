@@ -3,6 +3,7 @@
 //! Enforces ±15 minute clock-skew window, `X-Amz-Expires` (`1..604800s`),
 //! `x-amz-content-sha256` / `UNSIGNED-PAYLOAD` validation, and constant-time signature checks.
 
+import lin_s3.core as s3_core
 import std.crypto
 import std.encoding
 import std.hash
@@ -24,66 +25,6 @@ pub struct SigV4AuthResult {
 
 // --- UTC Calendar / ISO-8601 / AmzDate Conversion (Howard Hinnant Civil Algorithm) ---
 
-fun PadTwo(v: I64) -> String {
-	if v < 10 {
-		"0" + v.ToString()
-	} else {
-		v.ToString()
-	}
-}
-
-fun PadFour(v: I64) -> String {
-	if v < 10 {
-		"000" + v.ToString()
-	} else if v < 100 {
-		"00" + v.ToString()
-	} else if v < 1000 {
-		"0" + v.ToString()
-	} else {
-		v.ToString()
-	}
-}
-
-fun CivilFromUnixDays(z0: I64) -> struct(I64, I64, I64) {
-	let z = z0 + 719468
-	let era = if z >= 0 {
-		z / 146097
-	} else {
-		(z - 146096) / 146097
-	}
-	let doe = z - era * 146097
-	let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-	let y = yoe + era * 400
-	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-	let mp = (5 * doy + 2) / 153
-	let d = doy - (153 * mp + 2) / 5 + 1
-	let m = if mp < 10 { mp + 3 } else { mp - 9 }
-	let year = if m <= 2 { y + 1 } else { y }
-	.(year, m, d)
-}
-
-fun UnixDaysFromCivil(y0: I64, m: I64, d: I64) -> I64 {
-	let y = if m <= 2 { y0 - 1 } else { y0 }
-	let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
-	let yoe = y - era * 400
-	let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
-	let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-	era * 146097 + doe - 719468
-}
-
-/// Formats a Unix UTC timestamp as `"YYYY-MM-DDTHH:MM:SSZ"`.
-pub fun FormatIso8601Utc(unixSec: I64) -> String {
-	let sec = if unixSec < 0 { 0 } else { unixSec }
-	let days = sec / 86400
-	let rem = sec % 86400
-	let hour = rem / 3600
-	let min = rem % 3600 / 60
-	let s = rem % 60
-	let ymd = CivilFromUnixDays(days)
-	PadFour(ymd.0) + "-" + PadTwo(ymd.1) + "-" + PadTwo(ymd.2) + "T" + PadTwo(hour) + ":" +
-		PadTwo(min) + ":" + PadTwo(s) + "Z"
-}
-
 /// Formats a Unix UTC timestamp as AWS SigV4 `"YYYYMMDDTHHMMSSZ"`.
 pub fun FormatAmzDate(unixSec: I64) -> String {
 	let sec = if unixSec < 0 { 0 } else { unixSec }
@@ -92,64 +33,48 @@ pub fun FormatAmzDate(unixSec: I64) -> String {
 	let hour = rem / 3600
 	let min = rem % 3600 / 60
 	let s = rem % 60
-	let ymd = CivilFromUnixDays(days)
-	PadFour(ymd.0) + PadTwo(ymd.1) + PadTwo(ymd.2) + "T" + PadTwo(hour) + PadTwo(min) + PadTwo(s) + "Z"
-}
-
-fun ParseFixedDigits(s: String, start: I64, len: I64) -> ?I64 {
-	if start < 0 || s.Len() - start < len {
-		return .None
-	}
-	var acc: I64 = 0
-	var i: I64 = 0
-	for i < len {
-		let b = s.ByteAt(start + i)
-		if b < b'0' || b > b'9' {
-			return .None
-		}
-		acc = acc * 10 + (b - b'0') as I64
-		i += 1
-	}
-	.Some(acc)
+	let ymd = s3_core.CivilFromUnixDays(days)
+	s3_core.PadFour(ymd.0) + s3_core.PadTwo(ymd.1) + s3_core.PadTwo(ymd.2) + "T" +
+		s3_core.PadTwo(hour) + s3_core.PadTwo(min) + s3_core.PadTwo(s) + "Z"
 }
 
 /// Parses `"YYYYMMDDTHHMMSSZ"` into Unix UTC seconds.
-pub fun ParseAmzDate(amzDate: String) -> I64 ! S3Error {
+pub fun ParseAmzDate(amzDate: String) -> I64 ! s3_core.S3Error {
 	if amzDate.Len() != 16 || amzDate.ByteAt(8) != b'T' || amzDate.ByteAt(15) != b'Z' {
-		return .Err(S3Error.BadRequest("InvalidArgument", "malformed X-Amz-Date"))
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "malformed X-Amz-Date"))
 	}
-	let year = ParseFixedDigits(amzDate, 0, 4) ?? -1
-	let month = ParseFixedDigits(amzDate, 4, 2) ?? -1
-	let day = ParseFixedDigits(amzDate, 6, 2) ?? -1
-	let hour = ParseFixedDigits(amzDate, 9, 2) ?? -1
-	let min = ParseFixedDigits(amzDate, 11, 2) ?? -1
-	let sec = ParseFixedDigits(amzDate, 13, 2) ?? -1
+	let year = s3_core.ParseFixedDigits(amzDate, 0, 4) ?? -1
+	let month = s3_core.ParseFixedDigits(amzDate, 4, 2) ?? -1
+	let day = s3_core.ParseFixedDigits(amzDate, 6, 2) ?? -1
+	let hour = s3_core.ParseFixedDigits(amzDate, 9, 2) ?? -1
+	let min = s3_core.ParseFixedDigits(amzDate, 11, 2) ?? -1
+	let sec = s3_core.ParseFixedDigits(amzDate, 13, 2) ?? -1
 	if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 ||
 			hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
-		return .Err(S3Error.BadRequest("InvalidArgument", "out-of-range X-Amz-Date"))
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "out-of-range X-Amz-Date"))
 	}
-	let days = UnixDaysFromCivil(year, month, day)
+	let days = s3_core.UnixDaysFromCivil(year, month, day)
 	.Ok(days * 86400 + hour * 3600 + min * 60 + sec)
 }
 
 /// Parses RFC 3339 / ISO-8601 `"YYYY-MM-DDTHH:MM:SSZ"` into Unix UTC seconds (for Object Lock RetainUntilDate).
-pub fun ParseIso8601Utc(iso: String) -> I64 ! S3Error {
+pub fun ParseIso8601Utc(iso: String) -> I64 ! s3_core.S3Error {
 	if iso.Len() < 20 || iso.ByteAt(4) != b'-' || iso.ByteAt(7) != b'-' ||
 			(iso.ByteAt(10) != b'T' && iso.ByteAt(10) != b't') || iso.ByteAt(13) != b':' ||
 			iso.ByteAt(16) != b':' {
-		return .Err(S3Error.BadRequest("InvalidArgument", "invalid ISO-8601 timestamp"))
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "invalid ISO-8601 timestamp"))
 	}
-	let year = ParseFixedDigits(iso, 0, 4) ?? -1
-	let month = ParseFixedDigits(iso, 5, 2) ?? -1
-	let day = ParseFixedDigits(iso, 8, 2) ?? -1
-	let hour = ParseFixedDigits(iso, 11, 2) ?? -1
-	let min = ParseFixedDigits(iso, 14, 2) ?? -1
-	let sec = ParseFixedDigits(iso, 17, 2) ?? -1
+	let year = s3_core.ParseFixedDigits(iso, 0, 4) ?? -1
+	let month = s3_core.ParseFixedDigits(iso, 5, 2) ?? -1
+	let day = s3_core.ParseFixedDigits(iso, 8, 2) ?? -1
+	let hour = s3_core.ParseFixedDigits(iso, 11, 2) ?? -1
+	let min = s3_core.ParseFixedDigits(iso, 14, 2) ?? -1
+	let sec = s3_core.ParseFixedDigits(iso, 17, 2) ?? -1
 	if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 ||
 			hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
-		return .Err(S3Error.BadRequest("InvalidArgument", "out-of-range ISO-8601 timestamp"))
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "out-of-range ISO-8601 timestamp"))
 	}
-	let days = UnixDaysFromCivil(year, month, day)
+	let days = s3_core.UnixDaysFromCivil(year, month, day)
 	.Ok(days * 86400 + hour * 3600 + min * 60 + sec)
 }
 
@@ -304,7 +229,7 @@ fun CanonicalQueryString(pairs: List[struct(String, String)], excludeKey: String
 		}
 		encoded.Push(SigV4UriEncode(p.0, true) + "=" + SigV4UriEncode(p.1, true))
 	}
-	let sorted = SortStringList(encoded)
+	let sorted = s3_core.SortStringList(encoded)
 	let sb = StringBuilder.New()
 	var i: I64 = 0
 	for i < sorted.Len() {
@@ -338,7 +263,7 @@ fun NormalizeHeaderValue(v: String) -> String {
 	sb.Build()
 }
 
-fun LookupHeaderCI(headers: Map[String, String], lowerName: String) -> ?String {
+pub fun LookupHeaderCI(headers: Map[String, String], lowerName: String) -> ?String {
 	for k, v in headers {
 		if k.ToAsciiLower() == lowerName {
 			return .Some(v)
@@ -347,7 +272,7 @@ fun LookupHeaderCI(headers: Map[String, String], lowerName: String) -> ?String {
 	.None
 }
 
-fun SplitByChar(s: String, sep: U8) -> List[String] {
+pub fun SplitByChar(s: String, sep: U8) -> List[String] {
 	let out: List[String] = []
 	let n = s.Len()
 	var start: I64 = 0
@@ -386,7 +311,7 @@ fun BuildCanonicalRequest(
 	headers: Map[String, String],
 	signedHeadersList: List[String],
 	payloadHash: String,
-) -> String ! S3Error {
+) -> String ! s3_core.S3Error {
 	let decodedPath = PercentDecode(rawPath, false)
 	let canonUri = if decodedPath.Len() == 0 {
 		"/"
@@ -401,11 +326,11 @@ fun BuildCanonicalRequest(
 	for i < signedHeadersList.Len() {
 		let hName = signedHeadersList[i].Trim().ToAsciiLower()
 		if hName.Len() == 0 {
-			return .Err(S3Error.SignatureMismatch("empty signed header name"))
+			return .Err(s3_core.S3Error.SignatureMismatch("empty signed header name"))
 		}
 		let hVal = match LookupHeaderCI(headers, hName) {
 			.Some(v) => NormalizeHeaderValue(v)
-			.None => return .Err(S3Error.SignatureMismatch("missing signed header: " + hName))
+			.None => return .Err(s3_core.S3Error.SignatureMismatch("missing signed header: " + hName))
 		}
 		canonHdrs.Append(hName)
 		canonHdrs.AppendByte(b':')
@@ -432,13 +357,13 @@ pub fun VerifySigV4Header(
 	expectedRegion: String,
 	nowUnix: I64,
 	lookupSecret: (String) -> ?String,
-) -> SigV4AuthResult ! S3Error {
+) -> SigV4AuthResult ! s3_core.S3Error {
 	let authHdr = match LookupHeaderCI(headers, "authorization") {
 		.Some(v) => v.Trim()
-		.None => return .Err(S3Error.AccessDenied("missing Authorization header"))
+		.None => return .Err(s3_core.S3Error.AccessDenied("missing Authorization header"))
 	}
 	if !authHdr.StartsWith("AWS4-HMAC-SHA256 ") {
-		return .Err(S3Error.SignatureMismatch("unsupported authorization algorithm"))
+		return .Err(s3_core.S3Error.SignatureMismatch("unsupported authorization algorithm"))
 	}
 	let rest = authHdr.Slice(17, authHdr.Len())
 	let parts = SplitByChar(rest, b',')
@@ -456,27 +381,27 @@ pub fun VerifySigV4Header(
 		}
 	}
 	if credStr.Len() == 0 || signedHdrsStr.Len() == 0 || sigHex.Len() != 64 {
-		return .Err(S3Error.SignatureMismatch("malformed Authorization header parameters"))
+		return .Err(s3_core.S3Error.SignatureMismatch("malformed Authorization header parameters"))
 	}
 
 	let credParts = SplitByChar(credStr, b'/')
 	if credParts.Len() != 5 || credParts[3] != "s3" || credParts[4] != "aws4_request" {
-		return .Err(S3Error.SignatureMismatch("invalid SigV4 credential scope"))
+		return .Err(s3_core.S3Error.SignatureMismatch("invalid SigV4 credential scope"))
 	}
 	let accessKey = credParts[0]
 	let dateStamp = credParts[1]
 	let region = credParts[2]
 	if expectedRegion.Len() > 0 && region != expectedRegion {
-		return .Err(S3Error.SignatureMismatch("credential region mismatch"))
+		return .Err(s3_core.S3Error.SignatureMismatch("credential region mismatch"))
 	}
 
 	let amzDate = match LookupHeaderCI(headers, "x-amz-date") {
 		.Some(v) => v.Trim()
-		.None => return .Err(S3Error.AccessDenied("missing X-Amz-Date header"))
+		.None => return .Err(s3_core.S3Error.AccessDenied("missing X-Amz-Date header"))
 	}
 	let reqUnix = try ParseAmzDate(amzDate)
 	if !amzDate.StartsWith(dateStamp) {
-		return .Err(S3Error.SignatureMismatch("X-Amz-Date does not match credential date"))
+		return .Err(s3_core.S3Error.SignatureMismatch("X-Amz-Date does not match credential date"))
 	}
 	let skew = if nowUnix >= reqUnix {
 		nowUnix - reqUnix
@@ -484,7 +409,7 @@ pub fun VerifySigV4Header(
 		reqUnix - nowUnix
 	}
 	if skew > SIGV4_MAX_SKEW_SEC {
-		return .Err(S3Error.RequestTimeTooSkewed("request timestamp skew exceeds 15 minutes"))
+		return .Err(s3_core.S3Error.RequestTimeTooSkewed("request timestamp skew exceeds 15 minutes"))
 	}
 
 	// Verify payload hash (x-amz-content-sha256) or UNSIGNED-PAYLOAD.
@@ -497,7 +422,10 @@ pub fun VerifySigV4Header(
 			} else {
 				let lower = tv.ToAsciiLower()
 				if !crypto.ConstantTimeEq(lower.Bytes(), actualBodySha.Bytes()) {
-					return .Err(S3Error.BadRequest("XAmzContentSHA256Mismatch", "provided x-amz-content-sha256 does not match body"))
+					return .Err(s3_core.S3Error.BadRequest(
+						"XAmzContentSHA256Mismatch",
+						"provided x-amz-content-sha256 does not match body",
+					))
 				}
 				lower
 			}
@@ -507,7 +435,7 @@ pub fun VerifySigV4Header(
 
 	let secret = match lookupSecret(accessKey) {
 		.Some(s) => s
-		.None => return .Err(S3Error.AccessDenied("unknown or disabled AccessKeyId"))
+		.None => return .Err(s3_core.S3Error.AccessDenied("unknown or disabled AccessKeyId"))
 	}
 
 	let signedList = SplitByChar(signedHdrsStr, b';')
@@ -517,7 +445,7 @@ pub fun VerifySigV4Header(
 	let expectedSig = ComputeSigV4Signature(secret, dateStamp, region, "s3", stringToSign)
 
 	if !crypto.ConstantTimeEq(sigHex.Bytes(), expectedSig.Bytes()) {
-		return .Err(S3Error.SignatureMismatch("the request signature we calculated does not match"))
+		return .Err(s3_core.S3Error.SignatureMismatch("the request signature we calculated does not match"))
 	}
 
 	.Ok(SigV4AuthResult{
@@ -537,10 +465,10 @@ pub fun VerifyPresignedUrl(
 	expectedRegion: String,
 	nowUnix: I64,
 	lookupSecret: (String) -> ?String,
-) -> SigV4AuthResult ! S3Error {
+) -> SigV4AuthResult ! s3_core.S3Error {
 	let alg = GetQueryParam(queryPairs, "X-Amz-Algorithm") ?? ""
 	if alg != "AWS4-HMAC-SHA256" {
-		return .Err(S3Error.SignatureMismatch("invalid X-Amz-Algorithm"))
+		return .Err(s3_core.S3Error.SignatureMismatch("invalid X-Amz-Algorithm"))
 	}
 	let credStr = GetQueryParam(queryPairs, "X-Amz-Credential") ?? ""
 	let amzDate = GetQueryParam(queryPairs, "X-Amz-Date") ?? ""
@@ -550,39 +478,39 @@ pub fun VerifyPresignedUrl(
 
 	if credStr.Len() == 0 || amzDate.Len() == 0 || expiresStr.Len() == 0 ||
 			signedHdrsStr.Len() == 0 || sigHex.Len() != 64 {
-		return .Err(S3Error.AccessDenied("incomplete presigned URL query parameters"))
+		return .Err(s3_core.S3Error.AccessDenied("incomplete presigned URL query parameters"))
 	}
 
-	let expires = ParseFixedDigits(expiresStr, 0, expiresStr.Len()) ?? -1
+	let expires = s3_core.ParseFixedDigits(expiresStr, 0, expiresStr.Len()) ?? -1
 	if expires < 1 || expires > SIGV4_MAX_PRESIGN_EXPIRES_SEC {
-		return .Err(S3Error.AccessDenied("X-Amz-Expires out of valid range (1..604800)"))
+		return .Err(s3_core.S3Error.AccessDenied("X-Amz-Expires out of valid range (1..604800)"))
 	}
 
 	let reqUnix = try ParseAmzDate(amzDate)
 	if reqUnix - nowUnix > SIGV4_MAX_SKEW_SEC {
-		return .Err(S3Error.RequestTimeTooSkewed("presigned URL timestamp is too far in the future"))
+		return .Err(s3_core.S3Error.RequestTimeTooSkewed("presigned URL timestamp is too far in the future"))
 	}
 	if nowUnix > reqUnix + expires {
-		return .Err(S3Error.AccessDenied("presigned URL has expired"))
+		return .Err(s3_core.S3Error.AccessDenied("presigned URL has expired"))
 	}
 
 	let credParts = SplitByChar(credStr, b'/')
 	if credParts.Len() != 5 || credParts[3] != "s3" || credParts[4] != "aws4_request" {
-		return .Err(S3Error.SignatureMismatch("invalid presigned credential scope"))
+		return .Err(s3_core.S3Error.SignatureMismatch("invalid presigned credential scope"))
 	}
 	let accessKey = credParts[0]
 	let dateStamp = credParts[1]
 	let region = credParts[2]
 	if !amzDate.StartsWith(dateStamp) {
-		return .Err(S3Error.SignatureMismatch("presigned X-Amz-Date does not match credential date"))
+		return .Err(s3_core.S3Error.SignatureMismatch("presigned X-Amz-Date does not match credential date"))
 	}
 	if expectedRegion.Len() > 0 && region != expectedRegion {
-		return .Err(S3Error.SignatureMismatch("presigned region mismatch"))
+		return .Err(s3_core.S3Error.SignatureMismatch("presigned region mismatch"))
 	}
 
 	let secret = match lookupSecret(accessKey) {
 		.Some(s) => s
-		.None => return .Err(S3Error.AccessDenied("unknown or disabled AccessKeyId"))
+		.None => return .Err(s3_core.S3Error.AccessDenied("unknown or disabled AccessKeyId"))
 	}
 
 	let signedList = SplitByChar(signedHdrsStr, b';')
@@ -600,7 +528,7 @@ pub fun VerifyPresignedUrl(
 	let expectedSig = ComputeSigV4Signature(secret, dateStamp, region, "s3", stringToSign)
 
 	if !crypto.ConstantTimeEq(sigHex.Bytes(), expectedSig.Bytes()) {
-		return .Err(S3Error.SignatureMismatch("presigned URL signature mismatch"))
+		return .Err(s3_core.S3Error.SignatureMismatch("presigned URL signature mismatch"))
 	}
 
 	.Ok(SigV4AuthResult{

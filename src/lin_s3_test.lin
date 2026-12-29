@@ -1,5 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
+import lin_s3.auth
+import lin_s3.storage
 import auth_extra
 import std.fs
 import std.hash
@@ -261,7 +263,7 @@ fun TestIamProdFailClosedTotpAndConsoleCsrf(t: ^testing.Test) {
 		.New("POST", "/_console/login")
 		.WithBody("username=ROOTKEY123&password=SuperSecretPassword123!&totp=" + code))
 	t.Equal(okLogin.status, 302)
-	let setCookie = LookupHeaderCI(okLogin.headers, "set-cookie") ?? ""
+	let setCookie = auth.LookupHeaderCI(okLogin.headers, "set-cookie") ?? ""
 	t.Assert(setCookie.Contains("HttpOnly"))
 	t.Assert(setCookie.Contains("SameSite=Strict"))
 
@@ -272,7 +274,7 @@ fun TestIamProdFailClosedTotpAndConsoleCsrf(t: ^testing.Test) {
 	t.Equal(replayLogin.status, 401)
 
 	// Extract session cookie and load /_console -> 200 with CSP nonce header!
-	let semiParts = SplitByChar(setCookie, b';')
+	let semiParts = auth.SplitByChar(setCookie, b';')
 	let cookiePair = semiParts[0]
 	let authHdrs: Map[String, String] = [:]
 	authHdrs.Set("Cookie", cookiePair)
@@ -283,7 +285,7 @@ fun TestIamProdFailClosedTotpAndConsoleCsrf(t: ^testing.Test) {
 		body: ""
 	})
 	t.Equal(dash.status, 200)
-	let csp = LookupHeaderCI(dash.headers, "content-security-policy") ?? ""
+	let csp = auth.LookupHeaderCI(dash.headers, "content-security-policy") ?? ""
 	t.Assert(csp.Contains("nonce-"))
 
 	// Mutating POST with valid session but missing/wrong CSRF token MUST return 403!
@@ -348,7 +350,7 @@ fun TestS3ApiEndToEndCrudRangeWormMultipartAndMetrics(t: ^testing.Test) {
 	t.Equal(srv.HandleRequest(SignedReq("PUT", "/app-data", "", "", ak, sk, now)).status, 200)
 	let putResp = srv.HandleRequest(SignedReq("PUT", "/app-data/docs/hello.txt", "", "0123456789abcdef", ak, sk, now))
 	t.Equal(putResp.status, 200)
-	let etag = LookupHeaderCI(putResp.headers, "etag") ?? ""
+	let etag = auth.LookupHeaderCI(putResp.headers, "etag") ?? ""
 	t.Assert(etag.Len() > 10)
 
 	let delNonEmpty = srv.HandleRequest(SignedReq("DELETE", "/app-data", "", "", ak, sk, now))
@@ -387,12 +389,12 @@ fun TestS3ApiEndToEndCrudRangeWormMultipartAndMetrics(t: ^testing.Test) {
 	// CompleteMultipartUpload overwrite against WORM-locked key MUST also fail with 403!
 	let wInit = srv.HandleRequest(SignedReq("POST", "/app-data/locked.bin", "uploads=", "", ak, sk, now))
 	t.Equal(wInit.status, 200)
-	let wuStart = FindSubstringIndex(wInit.body, "<UploadId>") + 10
-	let wuEnd = FindSubstringIndex(wInit.body, "</UploadId>")
+	let wuStart = storage.FindSubstringIndex(wInit.body, "<UploadId>") + 10
+	let wuEnd = storage.FindSubstringIndex(wInit.body, "</UploadId>")
 	let wUploadId = wInit.body.Slice(wuStart, wuEnd)
 	let wp1 = srv.HandleRequest(SignedReq("PUT", "/app-data/locked.bin", "partNumber=1&uploadId=" + wUploadId, "tampered-mp", ak, sk, now))
 	t.Equal(wp1.status, 200)
-	let we1 = LookupHeaderCI(wp1.headers, "etag") ?? ""
+	let we1 = auth.LookupHeaderCI(wp1.headers, "etag") ?? ""
 	let wCompXml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>" + we1 +
 		"</ETag></Part></CompleteMultipartUpload>"
 	let wComp = srv.HandleRequest(SignedReq("POST", "/app-data/locked.bin", "uploadId=" + wUploadId, wCompXml, ak, sk, now))
@@ -409,8 +411,8 @@ fun TestS3ApiEndToEndCrudRangeWormMultipartAndMetrics(t: ^testing.Test) {
 	// 6. 3-Part Multipart Upload + CompleteMultipartUpload + byte-exact readback
 	let initResp = srv.HandleRequest(SignedReq("POST", "/app-data/multi.bin", "uploads=", "", ak, sk, now))
 	t.Equal(initResp.status, 200)
-	let uStart = FindSubstringIndex(initResp.body, "<UploadId>") + 10
-	let uEnd = FindSubstringIndex(initResp.body, "</UploadId>")
+	let uStart = storage.FindSubstringIndex(initResp.body, "<UploadId>") + 10
+	let uEnd = storage.FindSubstringIndex(initResp.body, "</UploadId>")
 	let uploadId = initResp.body.Slice(uStart, uEnd)
 
 	let p1Resp = srv.HandleRequest(SignedReq("PUT", "/app-data/multi.bin", "partNumber=1&uploadId=" + uploadId, "PART-ONE|", ak, sk, now))
@@ -420,9 +422,9 @@ fun TestS3ApiEndToEndCrudRangeWormMultipartAndMetrics(t: ^testing.Test) {
 	t.Equal(p2Resp.status, 200)
 	t.Equal(p3Resp.status, 200)
 
-	let e1 = LookupHeaderCI(p1Resp.headers, "etag") ?? ""
-	let e2 = LookupHeaderCI(p2Resp.headers, "etag") ?? ""
-	let e3 = LookupHeaderCI(p3Resp.headers, "etag") ?? ""
+	let e1 = auth.LookupHeaderCI(p1Resp.headers, "etag") ?? ""
+	let e2 = auth.LookupHeaderCI(p2Resp.headers, "etag") ?? ""
+	let e3 = auth.LookupHeaderCI(p3Resp.headers, "etag") ?? ""
 	let completeXml = "<CompleteMultipartUpload>" + "<Part><PartNumber>1</PartNumber><ETag>" + e1 +
 		"</ETag></Part>" + "<Part><PartNumber>2</PartNumber><ETag>" + e2 + "</ETag></Part>" +
 		"<Part><PartNumber>3</PartNumber><ETag>" + e3 + "</ETag></Part>" +

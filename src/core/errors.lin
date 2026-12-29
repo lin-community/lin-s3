@@ -1,0 +1,246 @@
+//! Structured AWS S3 error codes, HTTP status mapping, and strict XML error rendering.
+
+import xml
+
+/// Structured S3-compatible error returned across storage, auth, multipart, and HTTP layers.
+pub struct S3Error {
+	pub status: I64
+	pub code: String
+	pub message: String
+	pub resource: String = ""
+}
+
+def S3Error {
+	/// Constructs a new `S3Error`.
+	pub fun New(status: I64, code: String, message: String) -> S3Error {
+		S3Error{
+			status: status
+			code: code
+			message: message
+			resource: ""
+		}
+	}
+
+	/// Constructs a new `S3Error` associated with a specific `resource` path.
+	pub fun WithResource(status: I64, code: String, message: String, resource: String) -> S3Error {
+		S3Error{
+			status: status
+			code: code
+			message: message
+			resource: resource
+		}
+	}
+
+	pub fun BadRequest(code: String, message: String) -> S3Error {
+		S3Error.New(400, code, message)
+	}
+
+	pub fun AccessDenied(message: String) -> S3Error {
+		S3Error.New(403, "AccessDenied", message)
+	}
+
+	pub fun SignatureMismatch(message: String) -> S3Error {
+		S3Error.New(403, "SignatureDoesNotMatch", message)
+	}
+
+	pub fun RequestTimeTooSkewed(message: String) -> S3Error {
+		S3Error.New(403, "RequestTimeTooSkewed", message)
+	}
+
+	pub fun NoSuchBucket(bucket: String) -> S3Error {
+		S3Error.WithResource(404, "NoSuchBucket", "The specified bucket does not exist", "/" + bucket)
+	}
+
+	pub fun NoSuchKey(bucket: String, key: String) -> S3Error {
+		S3Error.WithResource(404, "NoSuchKey", "The specified key does not exist", "/" + bucket + "/" + key)
+	}
+
+	pub fun NoSuchUpload(uploadId: String) -> S3Error {
+		S3Error.WithResource(404, "NoSuchUpload", "The specified multipart upload does not exist", uploadId)
+	}
+
+	pub fun Conflict(code: String, message: String) -> S3Error {
+		S3Error.New(409, code, message)
+	}
+
+	pub fun InvalidRange(message: String) -> S3Error {
+		S3Error.New(416, "InvalidRange", message)
+	}
+
+	pub fun Internal(message: String) -> S3Error {
+		S3Error.New(500, "InternalError", message)
+	}
+
+	/// Serializes this error as a strictly escaped AWS S3 `<Error>` XML document using `xml.XmlWriter`.
+	pub fun ToXml(self, requestId: String) -> String {
+		var w = xml.XmlWriter.New()
+		_ = w.WriteXmlDecl()
+		_ = w.StartElementNoAttrs("Error")
+		_ = w.StartElementNoAttrs("Code")
+		_ = w.WriteText(self.code)
+		_ = w.EndElement()
+		_ = w.StartElementNoAttrs("Message")
+		_ = w.WriteText(self.message)
+		_ = w.EndElement()
+		if self.resource.Len() > 0 {
+			_ = w.StartElementNoAttrs("Resource")
+			_ = w.WriteText(self.resource)
+			_ = w.EndElement()
+		}
+		_ = w.StartElementNoAttrs("RequestId")
+		_ = w.WriteText(requestId)
+		_ = w.EndElement()
+		_ = w.EndElement()
+		match w.Finish() {
+			.Ok(s) => s
+			.Err(_) => #"<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code><Message>xml serialization error</Message></Error>"#
+		}
+	}
+}
+
+def S3Error: ToString {
+	pub fun ToString(self) -> String {
+		"s3 [" + self.status.ToString() + " " + self.code + "]: " + self.message
+	}
+}
+
+// --- Shared Pure Helpers ---
+
+pub fun ReasonText(status: I64) -> String {
+	match status {
+		200 => "OK"
+		204 => "No Content"
+		206 => "Partial Content"
+		302 => "Found"
+		304 => "Not Modified"
+		400 => "Bad Request"
+		401 => "Unauthorized"
+		403 => "Forbidden"
+		404 => "Not Found"
+		405 => "Method Not Allowed"
+		409 => "Conflict"
+		416 => "Range Not Satisfiable"
+		500 => "Internal Server Error"
+		503 => "Service Unavailable"
+		_ => "OK"
+	}
+}
+
+/// Validates an S3 bucket name (`3..63` lowercase ASCII `[a-z0-9-]`, starts/ends alnum, no `..`).
+pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
+	let n = bucket.Len()
+	if n < 3 || n > 63 {
+		return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name length must be 3..63"))
+	}
+	let first = bucket.ByteAt(0)
+	let last = bucket.ByteAt(n - 1)
+	let firstOk = (first >= b'a' && first <= b'z') || (first >= b'0' && first <= b'9')
+	let lastOk = (last >= b'a' && last <= b'z') || (last >= b'0' && last <= b'9')
+	if !firstOk || !lastOk {
+		return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name must start and end with lowercase letter or digit"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bucket.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-'
+		if !ok {
+			return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name contains forbidden character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+pub fun SortStringList(xs: List[String]) -> List[String] {
+	let out = List[String].WithCapacity(xs.Len())
+	out.AppendAll(xs)
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j = i
+		for j > 0 && out[j - 1] > cur {
+			out[j] = out[j - 1]
+			j -= 1
+		}
+		out[j] = cur
+		i += 1
+	}
+	out
+}
+
+pub fun PadTwo(v: I64) -> String {
+	if v < 10 {
+		"0" + v.ToString()
+	} else {
+		v.ToString()
+	}
+}
+
+pub fun PadFour(v: I64) -> String {
+	if v < 10 {
+		"000" + v.ToString()
+	} else if v < 100 {
+		"00" + v.ToString()
+	} else if v < 1000 {
+		"0" + v.ToString()
+	} else {
+		v.ToString()
+	}
+}
+
+pub fun CivilFromUnixDays(z0: I64) -> struct(I64, I64, I64) {
+	let z = z0 + 719468
+	let era = if z >= 0 {
+		z / 146097
+	} else {
+		(z - 146096) / 146097
+	}
+	let doe = z - era * 146097
+	let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+	let y = yoe + era * 400
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+	let mp = (5 * doy + 2) / 153
+	let d = doy - (153 * mp + 2) / 5 + 1
+	let m = if mp < 10 { mp + 3 } else { mp - 9 }
+	let year = if m <= 2 { y + 1 } else { y }
+	.(year, m, d)
+}
+
+pub fun UnixDaysFromCivil(y0: I64, m: I64, d: I64) -> I64 {
+	let y = if m <= 2 { y0 - 1 } else { y0 }
+	let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+	let yoe = y - era * 400
+	let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+	let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+	era * 146097 + doe - 719468
+}
+
+/// Formats a Unix UTC timestamp as `"YYYY-MM-DDTHH:MM:SSZ"`.
+pub fun FormatIso8601Utc(unixSec: I64) -> String {
+	let sec = if unixSec < 0 { 0 } else { unixSec }
+	let days = sec / 86400
+	let rem = sec % 86400
+	let hour = rem / 3600
+	let min = rem % 3600 / 60
+	let s = rem % 60
+	let ymd = CivilFromUnixDays(days)
+	PadFour(ymd.0) + "-" + PadTwo(ymd.1) + "-" + PadTwo(ymd.2) + "T" + PadTwo(hour) + ":" +
+		PadTwo(min) + ":" + PadTwo(s) + "Z"
+}
+
+pub fun ParseFixedDigits(s: String, start: I64, len: I64) -> ?I64 {
+	if start < 0 || s.Len() - start < len {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < len {
+		let b = s.ByteAt(start + i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(acc)
+}

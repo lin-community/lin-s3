@@ -2,6 +2,7 @@
 //! with per-shard SHA-256 bit-rot verification, atomic temp+rename writes,
 //! on-demand/auto self-healing, strict bucket/key traversal guards, and WORM Object Lock.
 
+import lin_s3.core as s3_core
 import erasure
 import magic_mime
 import std.fs
@@ -30,40 +31,15 @@ pub const MAX_LIST_KEYS: I64 = 1000
 
 // --- Strict Bucket & Object Key Validation (Path Traversal Prevention) ---
 
-/// Validates an S3 bucket name (`3..63` lowercase ASCII `[a-z0-9-]`, starts/ends alnum, no `..`).
-pub fun ValidateBucketName(bucket: String) -> Unit ! S3Error {
-	let n = bucket.Len()
-	if n < 3 || n > 63 {
-		return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name length must be 3..63"))
-	}
-	let first = bucket.ByteAt(0)
-	let last = bucket.ByteAt(n - 1)
-	let firstOk = (first >= b'a' && first <= b'z') || (first >= b'0' && first <= b'9')
-	let lastOk = (last >= b'a' && last <= b'z') || (last >= b'0' && last <= b'9')
-	if !firstOk || !lastOk {
-		return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name must start and end with lowercase letter or digit"))
-	}
-	var i: I64 = 0
-	for i < n {
-		let b = bucket.ByteAt(i)
-		let ok = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'-'
-		if !ok {
-			return .Err(S3Error.BadRequest("InvalidBucketName", "bucket name contains forbidden character"))
-		}
-		i += 1
-	}
-	.Ok(.())
-}
-
 /// Validates an S3 object key (`1..1024` bytes), strictly rejecting NUL, control bytes,
 /// leading `/`, backslashes, empty segments (`//`), and `.` or `..` traversal segments.
-pub fun ValidateObjectKey(key: String) -> Unit ! S3Error {
+pub fun ValidateObjectKey(key: String) -> Unit ! s3_core.S3Error {
 	let n = key.Len()
 	if n == 0 || n > 1024 {
-		return .Err(S3Error.BadRequest("InvalidArgument", "object key length must be 1..1024 bytes"))
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "object key length must be 1..1024 bytes"))
 	}
 	if key.ByteAt(0) == b'/' || key.ByteAt(n - 1) == b'/' {
-		return .Err(S3Error.BadRequest("InvalidArgument", "object key must not start or end with '/'"))
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "object key must not start or end with '/'"))
 	}
 	var segStart: I64 = 0
 	var i: I64 = 0
@@ -71,20 +47,20 @@ pub fun ValidateObjectKey(key: String) -> Unit ! S3Error {
 		if i == n || key.ByteAt(i) == b'/' {
 			let segLen = i - segStart
 			if segLen == 0 {
-				return .Err(S3Error.BadRequest("InvalidArgument", "object key contains empty path segment"))
+				return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "object key contains empty path segment"))
 			}
 			let seg = key.Slice(segStart, i)
 			if seg == "." || seg == ".." {
-				return .Err(S3Error.BadRequest("InvalidArgument", "object key path traversal segment rejected"))
+				return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "object key path traversal segment rejected"))
 			}
 			if seg.EndsWith(".shard") || seg.EndsWith(".meta.json") || seg.Contains(".tmp.") {
-				return .Err(S3Error.BadRequest("InvalidArgument", "object key uses reserved internal suffix"))
+				return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "object key uses reserved internal suffix"))
 			}
 			segStart = i + 1
 		} else {
 			let b = key.ByteAt(i)
 			if b == 0u8 || b < 32u8 || b == 127u8 || b == b'\\' {
-				return .Err(S3Error.BadRequest("InvalidArgument", "object key contains forbidden control or backslash byte"))
+				return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "object key contains forbidden control or backslash byte"))
 			}
 		}
 		i += 1
@@ -193,11 +169,11 @@ fun EncodeObjectMetaJson(m: ObjectMeta) -> String {
 	json.Value.Obj(root).Stringify()
 }
 
-fun DecodeObjectMetaJson(raw: String) -> ObjectMeta ! S3Error {
+fun DecodeObjectMetaJson(raw: String) -> ObjectMeta ! s3_core.S3Error {
 	let opts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 16 }
 	let root = match json.ParseWith(raw, opts) {
 		.Ok(v) => v
-		.Err(e) => return .Err(S3Error.Internal("corrupt object metadata JSON: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.Internal("corrupt object metadata JSON: " + e.ToString()))
 	}
 	let bucket = root.GetStr("bucket") ?? ""
 	let key = root.GetStr("key") ?? ""
@@ -220,7 +196,7 @@ fun DecodeObjectMetaJson(raw: String) -> ObjectMeta ! S3Error {
 		}
 	}
 	if bucket.Len() == 0 || key.Len() == 0 || size < 0 || shardSize <= 0 || shaList.Len() != RS_TOTAL_SHARDS {
-		return .Err(S3Error.Internal("incomplete object metadata"))
+		return .Err(s3_core.S3Error.Internal("incomplete object metadata"))
 	}
 	let cm: Map[String, String] = [:]
 	if let .Some(cmObj) = root.GetObj("customMeta") {
@@ -247,47 +223,30 @@ fun DecodeObjectMetaJson(raw: String) -> ObjectMeta ! S3Error {
 	})
 }
 
-fun AtomicWriteBytes(targetPath: String, data: Slice[U8]) -> Unit ! S3Error {
+fun AtomicWriteBytes(targetPath: String, data: Slice[U8]) -> Unit ! s3_core.S3Error {
 	let parent = path.Path.New(targetPath).Dir().AsString()
 	if parent.Len() > 0 && parent != "." {
 		match fs.EnsureDir(parent) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(S3Error.Internal("mkdir failed: " + e.ToString()))
+			.Err(e) => return .Err(s3_core.S3Error.Internal("mkdir failed: " + e.ToString()))
 		}
 	}
 	let tmpPath = targetPath + ".tmp." + uuid.NewV7().ToString()
 	match fs.WriteBytes(tmpPath, data) {
 		.Ok(_) => {}
-		.Err(e) => return .Err(S3Error.Internal("temp write failed: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.Internal("temp write failed: " + e.ToString()))
 	}
 	match fs.Rename(tmpPath, targetPath) {
 		.Ok(_) => .Ok(.())
 		.Err(e) => {
 			_ = fs.Remove(tmpPath)
-			.Err(S3Error.Internal("atomic rename failed: " + e.ToString()))
+			.Err(s3_core.S3Error.Internal("atomic rename failed: " + e.ToString()))
 		}
 	}
 }
 
-fun AtomicWriteText(targetPath: String, text: String) -> Unit ! S3Error {
+fun AtomicWriteText(targetPath: String, text: String) -> Unit ! s3_core.S3Error {
 	AtomicWriteBytes(targetPath, text.Bytes())
-}
-
-fun SortStringList(xs: List[String]) -> List[String] {
-	let out = List[String].WithCapacity(xs.Len())
-	out.AppendAll(xs)
-	var i: I64 = 1
-	for i < out.Len() {
-		let cur = out[i]
-		var j = i
-		for j > 0 && out[j - 1] > cur {
-			out[j] = out[j - 1]
-			j -= 1
-		}
-		out[j] = cur
-		i += 1
-	}
-	out
 }
 
 struct StoreIndex {
@@ -297,21 +256,21 @@ struct StoreIndex {
 
 /// Thread-safe `k=4, m=2` Reed-Solomon erasure-coded object store over 6 disk directories (`d0..d5`).
 pub struct ErasureStore {
-	dataDir: String
-	diskDirs: List[String]
-	encoder: erasure.RsEncoder
-	index: sync.RwLock[StoreIndex]
+	internal dataDir: String
+	internal diskDirs: List[String]
+	internal encoder: erasure.RsEncoder
+	internal index: sync.RwLock[StoreIndex]
 }
 
 def ErasureStore {
 	/// Opens (or initializes) a 6-disk `d0..d5` `k=4, m=2` Reed-Solomon `ErasureStore` at `dataDir`.
-	pub fun Open(dataDir: String) -> ErasureStore ! S3Error {
+	pub fun Open(dataDir: String) -> ErasureStore ! s3_core.S3Error {
 		if dataDir.Len() == 0 {
-			return .Err(S3Error.BadRequest("InvalidArgument", "dataDir must not be empty"))
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "dataDir must not be empty"))
 		}
 		match fs.EnsureDir(dataDir) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(S3Error.Internal("failed to create dataDir: " + e.ToString()))
+			.Err(e) => return .Err(s3_core.S3Error.Internal("failed to create dataDir: " + e.ToString()))
 		}
 		let diskDirs = List[String].WithCapacity(RS_TOTAL_SHARDS)
 		var d: I64 = 0
@@ -319,14 +278,14 @@ def ErasureStore {
 			let dir = path.Path.New(dataDir).Join("d" + d.ToString()).AsString()
 			match fs.EnsureDir(dir) {
 				.Ok(_) => {}
-				.Err(e) => return .Err(S3Error.Internal("failed to create disk dir " + dir + ": " + e.ToString()))
+				.Err(e) => return .Err(s3_core.S3Error.Internal("failed to create disk dir " + dir + ": " + e.ToString()))
 			}
 			diskDirs.Push(dir)
 			d += 1
 		}
 		let enc = match erasure.RsEncoder.New(RS_DATA_SHARDS, RS_PARITY_SHARDS) {
 			.Ok(e) => e
-			.Err(e) => return .Err(S3Error.Internal("RS encoder init failed: " + e.ToString()))
+			.Err(e) => return .Err(s3_core.S3Error.Internal("RS encoder init failed: " + e.ToString()))
 		}
 		let store = ErasureStore{
 			dataDir: dataDir
@@ -353,11 +312,17 @@ def ErasureStore {
 		path.Path.New(self.diskDirs[diskIdx]).Join(bucket).Join(key + ".meta.json").AsString()
 	}
 
-	fun BucketDir(self, diskIdx: I64, bucket: String) -> String {
+	internal fun BucketDir(self, diskIdx: I64, bucket: String) -> String {
 		path.Path.New(self.diskDirs[diskIdx]).Join(bucket).AsString()
 	}
 
-	fun ScanBucketMetaDir(self, diskIdx: I64, bucket: String, relPrefix: String, out: Map[String, ObjectMeta]) {
+	internal fun ScanBucketMetaDir(
+		self,
+		diskIdx: I64,
+		bucket: String,
+		relPrefix: String,
+		out: Map[String, ObjectMeta],
+	) {
 		let dir = if relPrefix.Len() == 0 {
 			self.BucketDir(diskIdx, bucket)
 		} else {
@@ -389,7 +354,7 @@ def ErasureStore {
 	}
 
 	/// Rebuilds the in-memory bucket and object index by scanning `d0..d5` (tolerating missing disks).
-	pub fun ReloadIndexFromDisk(self) -> Unit ! S3Error {
+	pub fun ReloadIndexFromDisk(self) -> Unit ! s3_core.S3Error {
 		let buckets: Map[String, BucketMeta] = [:]
 		let objects: Map[String, Map[String, ObjectMeta]] = [:]
 		var d: I64 = 0
@@ -397,13 +362,14 @@ def ErasureStore {
 			if let .Ok(entries) = fs.ListEntries(self.diskDirs[d]) {
 				for name in entries {
 					let fullPath = path.Path.New(self.diskDirs[d]).Join(name).AsString()
-					if fs.IsDir(fullPath) && ValidateBucketName(name).IsOk() {
+					if fs.IsDir(fullPath) && s3_core.ValidateBucketName(name).IsOk() {
 						if !buckets.Has(name) {
 							let now = time.SystemTime.Now().UnixSeconds()
-							buckets.Set(
-								name,
-								BucketMeta{ name: name; createdAtUnix: now; createdAtIso: FormatIso8601Utc(now) },
-							)
+							buckets.Set(name, BucketMeta{
+								name: name
+								createdAtUnix: now
+								createdAtIso: s3_core.FormatIso8601Utc(now)
+							})
 							let objMap: Map[String, ObjectMeta] = [:]
 							objects.Set(name, objMap)
 						}
@@ -453,13 +419,13 @@ def ErasureStore {
 	// --- Bucket Operations ---
 
 	/// Creates a new bucket across `d0..d5`.
-	pub fun CreateBucket(self, bucket: String) -> Unit ! S3Error {
-		try ValidateBucketName(bucket)
+	pub fun CreateBucket(self, bucket: String) -> Unit ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		var guard = self.index.Write()
 		let st = guard.Get()
 		if st.buckets.Has(bucket) {
 			guard.Unlock()
-			return .Err(S3Error.Conflict("BucketAlreadyOwnedByYou", "bucket already exists: " + bucket))
+			return .Err(s3_core.S3Error.Conflict("BucketAlreadyOwnedByYou", "bucket already exists: " + bucket))
 		}
 		var d: I64 = 0
 		for d < RS_TOTAL_SHARDS {
@@ -467,7 +433,7 @@ def ErasureStore {
 				.Ok(_) => {}
 				.Err(e) => {
 					guard.Unlock()
-					return .Err(S3Error.Internal("failed to create bucket dir: " + e.ToString()))
+					return .Err(s3_core.S3Error.Internal("failed to create bucket dir: " + e.ToString()))
 				}
 			}
 			d += 1
@@ -476,7 +442,7 @@ def ErasureStore {
 		st.buckets.Set(bucket, BucketMeta{
 			name: bucket
 			createdAtUnix: now
-			createdAtIso: FormatIso8601Utc(now)
+			createdAtIso: s3_core.FormatIso8601Utc(now)
 		})
 		let objMap: Map[String, ObjectMeta] = [:]
 		st.objects.Set(bucket, objMap)
@@ -485,21 +451,21 @@ def ErasureStore {
 	}
 
 	/// Checks whether `bucket` exists.
-	pub fun HeadBucket(self, bucket: String) -> BucketMeta ! S3Error {
-		try ValidateBucketName(bucket)
+	pub fun HeadBucket(self, bucket: String) -> BucketMeta ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		var guard = self.index.Read()
 		let found = guard.Get().buckets.Get(bucket)
 		guard.Unlock()
 		match found {
 			.Some(b) => .Ok(b)
-			.None => .Err(S3Error.NoSuchBucket(bucket))
+			.None => .Err(s3_core.S3Error.NoSuchBucket(bucket))
 		}
 	}
 
 	/// Lists all buckets sorted alphabetically.
 	pub fun ListBuckets(self) -> List[BucketMeta] {
 		var guard = self.index.Read()
-		let names = SortStringList(guard.Get().buckets.Keys())
+		let names = s3_core.SortStringList(guard.Get().buckets.Keys())
 		let out = List[BucketMeta].WithCapacity(names.Len())
 		for n in names {
 			if let .Some(b) = guard.Get().buckets.Get(n) {
@@ -511,18 +477,18 @@ def ErasureStore {
 	}
 
 	/// Deletes an empty bucket across `d0..d5`; returns `409 BucketNotEmpty` if any objects remain.
-	pub fun DeleteBucket(self, bucket: String) -> Unit ! S3Error {
-		try ValidateBucketName(bucket)
+	pub fun DeleteBucket(self, bucket: String) -> Unit ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		var guard = self.index.Write()
 		let st = guard.Get()
 		if !st.buckets.Has(bucket) {
 			guard.Unlock()
-			return .Err(S3Error.NoSuchBucket(bucket))
+			return .Err(s3_core.S3Error.NoSuchBucket(bucket))
 		}
 		if let .Some(objs) = st.objects.Get(bucket) {
 			if objs.Len() > 0 {
 				guard.Unlock()
-				return .Err(S3Error.Conflict("BucketNotEmpty", "The bucket you tried to delete is not empty"))
+				return .Err(s3_core.S3Error.Conflict("BucketNotEmpty", "The bucket you tried to delete is not empty"))
 			}
 		}
 		var d: I64 = 0
@@ -544,8 +510,8 @@ def ErasureStore {
 		delimiter: String,
 		continuationToken: String,
 		maxKeysRaw: I64,
-	) -> ListObjectsResult ! S3Error {
-		try ValidateBucketName(bucket)
+	) -> ListObjectsResult ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		let maxKeys = if maxKeysRaw <= 0 {
 			MAX_LIST_KEYS
 		} else if maxKeysRaw > MAX_LIST_KEYS {
@@ -558,7 +524,7 @@ def ErasureStore {
 		let st = guard.Get()
 		if !st.buckets.Has(bucket) {
 			guard.Unlock()
-			return .Err(S3Error.NoSuchBucket(bucket))
+			return .Err(s3_core.S3Error.NoSuchBucket(bucket))
 		}
 		let objMap = match st.objects.Get(bucket) {
 			.Some(m) => m
@@ -576,7 +542,7 @@ def ErasureStore {
 				})
 			}
 		}
-		let sortedKeys = SortStringList(objMap.Keys())
+		let sortedKeys = s3_core.SortStringList(objMap.Keys())
 		let contents: List[ObjectMeta] = []
 		let commonPrefixes: List[String] = []
 		let seenPrefixes: Map[String, Bool] = [:]
@@ -643,18 +609,18 @@ def ErasureStore {
 		key: String,
 		data: List[U8],
 		opts: PutObjectOptions,
-	) -> ObjectMeta ! S3Error {
-		try ValidateBucketName(bucket)
+	) -> ObjectMeta ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		try ValidateObjectKey(key)
 		if data.Len() > MAX_OBJECT_BYTES {
-			return .Err(S3Error.BadRequest("EntityTooLarge", "object exceeds max size limit"))
+			return .Err(s3_core.S3Error.BadRequest("EntityTooLarge", "object exceeds max size limit"))
 		}
 		_ = try self.HeadBucket(bucket)
 		let now = time.SystemTime.Now().UnixSeconds()
 		// Enforce WORM Object Lock immutability on overwrite (covers both direct PUT and Multipart Complete).
 		if let .Ok(existing) = self.HeadObject(bucket, key) {
 			if existing.retainUntilUnix > now {
-				return .Err(S3Error.AccessDenied("object is protected by WORM Object Lock retention until " + FormatIso8601Utc(existing.retainUntilUnix)))
+				return .Err(s3_core.S3Error.AccessDenied("object is protected by WORM Object Lock retention until " + s3_core.FormatIso8601Utc(existing.retainUntilUnix)))
 			}
 		}
 
@@ -691,7 +657,7 @@ def ErasureStore {
 		}
 		match self.encoder.Encode(shardSlices.AsSlice()) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(S3Error.Internal("RS encode failed: " + e.ToString()))
+			.Err(e) => return .Err(s3_core.S3Error.Internal("RS encode failed: " + e.ToString()))
 		}
 
 		let shardHashes = List[String].WithCapacity(RS_TOTAL_SHARDS)
@@ -725,7 +691,7 @@ def ErasureStore {
 			etag: etag
 			contentType: ct
 			lastModifiedUnix: now
-			lastModifiedIso: FormatIso8601Utc(now)
+			lastModifiedIso: s3_core.FormatIso8601Utc(now)
 			shardSha256: shardHashes
 			customMeta: opts.customMeta
 			retainUntilUnix: opts.retainUntilUnix
@@ -746,7 +712,7 @@ def ErasureStore {
 			s += 1
 		}
 		if writtenDisks < RS_DATA_SHARDS {
-			return .Err(S3Error.Internal("failed to persist quorum (>=4) erasure shards"))
+			return .Err(s3_core.S3Error.Internal("failed to persist quorum (>=4) erasure shards"))
 		}
 
 		var guard = self.index.Write()
@@ -766,7 +732,7 @@ def ErasureStore {
 		.Ok(meta)
 	}
 
-	fun LoadMetaFromAnyDisk(self, bucket: String, key: String) -> ObjectMeta ! S3Error {
+	internal fun LoadMetaFromAnyDisk(self, bucket: String, key: String) -> ObjectMeta ! s3_core.S3Error {
 		var d: I64 = 0
 		for d < RS_TOTAL_SHARDS {
 			if let .Ok(raw) = fs.ReadText(self.MetaPath(d, bucket, key)) {
@@ -776,12 +742,12 @@ def ErasureStore {
 			}
 			d += 1
 		}
-		.Err(S3Error.NoSuchKey(bucket, key))
+		.Err(s3_core.S3Error.NoSuchKey(bucket, key))
 	}
 
 	/// Returns object metadata without reading shard payloads.
-	pub fun HeadObject(self, bucket: String, key: String) -> ObjectMeta ! S3Error {
-		try ValidateBucketName(bucket)
+	pub fun HeadObject(self, bucket: String, key: String) -> ObjectMeta ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		try ValidateObjectKey(key)
 		_ = try self.HeadBucket(bucket)
 		var guard = self.index.Read()
@@ -799,8 +765,8 @@ def ErasureStore {
 	/// Reads `(bucket, key)` from `d0..d5`, verifying every shard's SHA-256 against bit-rot.
 	/// Automatically reconstructs up to 2 missing/corrupt shards via Reed-Solomon; when `autoHeal`
 	/// is `true`, atomically rewrites repaired shards and metadata back to disk.
-	pub fun GetObject(self, bucket: String, key: String, autoHeal: Bool) -> ObjectReadResult ! S3Error {
-		try ValidateBucketName(bucket)
+	pub fun GetObject(self, bucket: String, key: String, autoHeal: Bool) -> ObjectReadResult ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		try ValidateObjectKey(key)
 		_ = try self.HeadBucket(bucket)
 		let meta = try self.LoadMetaFromAnyDisk(bucket, key)
@@ -837,7 +803,7 @@ def ErasureStore {
 
 		if healthyCount < RS_DATA_SHARDS {
 			let lost = RS_TOTAL_SHARDS - healthyCount
-			return .Err(S3Error.Internal("unrecoverable erasure object " + bucket + "/" + key + ": " + lost.ToString() +
+			return .Err(s3_core.S3Error.Internal("unrecoverable erasure object " + bucket + "/" + key + ": " + lost.ToString() +
 				" shards missing or bit-rotted (max tolerable = 2)"))
 		}
 
@@ -852,13 +818,13 @@ def ErasureStore {
 			}
 			match self.encoder.Reconstruct(shardSlices.AsSlice(), present.AsSlice()) {
 				.Ok(_) => {}
-				.Err(e) => return .Err(S3Error.Internal("RS reconstruct failed: " + e.ToString()))
+				.Err(e) => return .Err(s3_core.S3Error.Internal("RS reconstruct failed: " + e.ToString()))
 			}
 			// Verify every reconstructed shard matches its recorded SHA-256 digest!
 			s = 0
 			for s < RS_TOTAL_SHARDS {
 				if hash.Sha256Hex(shardLists[s].AsSlice()) != meta.shardSha256[s] {
-					return .Err(S3Error.Internal("post-reconstruction SHA-256 mismatch on shard d" + s.ToString()))
+					return .Err(s3_core.S3Error.Internal("post-reconstruction SHA-256 mismatch on shard d" + s.ToString()))
 				}
 				s += 1
 			}
@@ -903,7 +869,7 @@ def ErasureStore {
 	}
 
 	/// Explicitly checks and heals all 6 shards and metadata files of `(bucket, key)`.
-	pub fun HealObject(self, bucket: String, key: String) -> HealReport ! S3Error {
+	pub fun HealObject(self, bucket: String, key: String) -> HealReport ! s3_core.S3Error {
 		var rep = HealReport{ scannedObjects: 1 }
 		match self.GetObject(bucket, key, true) {
 			.Ok(res) => {
@@ -933,12 +899,12 @@ def ErasureStore {
 	}
 
 	/// Scans and heals every object in `bucket`, returning an aggregate `HealReport`.
-	pub fun HealBucket(self, bucket: String) -> HealReport ! S3Error {
-		try ValidateBucketName(bucket)
+	pub fun HealBucket(self, bucket: String) -> HealReport ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		_ = try self.HeadBucket(bucket)
 		var guard = self.index.Read()
 		let keys: List[String] = match guard.Get().objects.Get(bucket) {
-			.Some(m) => SortStringList(m.Keys())
+			.Some(m) => s3_core.SortStringList(m.Keys())
 			.None => List[String].New()
 		}
 		guard.Unlock()
@@ -961,15 +927,16 @@ def ErasureStore {
 	}
 
 	/// Deletes `(bucket, key)` across `d0..d5`, strictly enforcing WORM Object Lock (`403 AccessDenied`).
-	pub fun DeleteObject(self, bucket: String, key: String, nowUnix: I64) -> Unit ! S3Error {
-		try ValidateBucketName(bucket)
+	pub fun DeleteObject(self, bucket: String, key: String, nowUnix: I64) -> Unit ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		try ValidateObjectKey(key)
 		_ = try self.HeadBucket(bucket)
 
 		match self.HeadObject(bucket, key) {
 			.Ok(meta) => {
 				if meta.retainUntilUnix > nowUnix {
-					return .Err(S3Error.AccessDenied("object is WORM-locked (" + meta.lockMode + ") until " + FormatIso8601Utc(meta.retainUntilUnix)))
+					return .Err(s3_core.S3Error.AccessDenied("object is WORM-locked (" + meta.lockMode + ") until " +
+						s3_core.FormatIso8601Utc(meta.retainUntilUnix)))
 				}
 			}
 			.Err(e) => {
@@ -1014,7 +981,7 @@ def ErasureStore {
 	}
 }
 
-fun FindSubstringIndex(haystack: String, needle: String) -> I64 {
+pub fun FindSubstringIndex(haystack: String, needle: String) -> I64 {
 	let hn = haystack.Len()
 	let nn = needle.Len()
 	if nn == 0 {

@@ -2,17 +2,29 @@
 //! Lin Cyan dual themes, per-response CSPRNG CSP nonce, `HttpOnly; SameSite=Strict` cookies,
 //! Argon2id + optional TOTP login, and constant-time CSRF protection on all mutations).
 
+import lin_s3.auth
+import lin_s3.core as s3_core
+import lin_s3.storage
 import loom_ui
 import std.http
 import std.strings
 import std.time
 
+/// Dependency bundle passed by `S3Server` to the `/_console/*` Web Console (acyclic boundary).
+pub struct ConsoleContext {
+	pub store: storage.ErasureStore
+	pub iam: auth.IamManager
+	pub region: String
+	pub onHeal: (I64) -> Unit
+	pub onRefresh: () -> Unit
+}
+
 fun ExtractCookie(headers: Map[String, String], name: String) -> String {
-	let raw = match LookupHeaderCI(headers, "cookie") {
+	let raw = match auth.LookupHeaderCI(headers, "cookie") {
 		.Some(v) => v
 		.None => return ""
 	}
-	let parts = SplitByChar(raw, b';')
+	let parts = auth.SplitByChar(raw, b';')
 	let prefix = name + "="
 	for p in parts {
 		let tp = p.Trim()
@@ -25,15 +37,15 @@ fun ExtractCookie(headers: Map[String, String], name: String) -> String {
 
 fun ParseFormUrlEncoded(body: String) -> Map[String, String] {
 	let out: Map[String, String] = [:]
-	let pairs = ParseQueryPairs(body)
+	let pairs = auth.ParseQueryPairs(body)
 	for p in pairs {
-		out.Set(PercentDecode(p.0, true), PercentDecode(p.1, true))
+		out.Set(auth.PercentDecode(p.0, true), auth.PercentDecode(p.1, true))
 	}
 	out
 }
 
 fun ConsoleHtmlResponse(status: I64, title: String, bodyNode: loom_ui.VNode) -> http.Response {
-	let nonce = match RandomHex(16) {
+	let nonce = match auth.RandomHex(16) {
 		.Ok(n) => n
 		.Err(_) => {
 			let errHdrs: Map[String, String] = [:]
@@ -76,7 +88,7 @@ fun ConsoleHtmlResponse(status: I64, title: String, bodyNode: loom_ui.VNode) -> 
 	hdrs.Set("Cache-Control", "no-store")
 	http.Response{
 		status: status
-		statusText: ReasonText(status)
+		statusText: s3_core.ReasonText(status)
 		headers: hdrs
 		body: html
 	}
@@ -94,7 +106,7 @@ fun ConsoleRedirect(location: String) -> http.Response {
 	}
 }
 
-fun RenderNav(sess: ConsoleSession) -> loom_ui.VNode {
+fun RenderNav(sess: auth.ConsoleSession) -> loom_ui.VNode {
 	let logoutForm = loom_ui.El(
 		"form",
 		[loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/logout")],
@@ -152,7 +164,7 @@ fun RenderLoginPage(totpEnabled: Bool, errorMsg: String) -> http.Response {
 	ConsoleHtmlResponse(if errorMsg.Len() > 0 { 401 } else { 200 }, "Login", loom_ui.Div("console-card", children))
 }
 
-fun RenderOverviewPage(srv: S3Server, sess: ConsoleSession) -> http.Response {
+fun RenderOverviewPage(srv: ConsoleContext, sess: auth.ConsoleSession) -> http.Response {
 	let summary = srv.store.StorageSummary()
 	let disks = srv.store.DiskHealth()
 	var healthy: I64 = 0
@@ -255,8 +267,8 @@ fun RenderOverviewPage(srv: S3Server, sess: ConsoleSession) -> http.Response {
 }
 
 fun RenderBucketsPage(
-	srv: S3Server,
-	sess: ConsoleSession,
+	srv: ConsoleContext,
+	sess: auth.ConsoleSession,
 	selectedBucket: String,
 	host: String,
 	notice: String,
@@ -339,11 +351,11 @@ fun RenderBucketsPage(
 		if let .Ok(lr) = srv.store.ListObjectsV2(activeBucket, "", "", "", 100) {
 			for o in lr.contents {
 				let wormStatus = if o.retainUntilUnix > now {
-					o.lockMode + " until " + FormatIso8601Utc(o.retainUntilUnix)
+					o.lockMode + " until " + s3_core.FormatIso8601Utc(o.retainUntilUnix)
 				} else {
 					"none"
 				}
-				let dlPath = PresignPathV4(
+				let dlPath = auth.PresignPathV4(
 					"GET",
 					"/" + activeBucket + "/" + o.key,
 					host,
@@ -406,7 +418,7 @@ fun RenderBucketsPage(
 	ConsoleHtmlResponse(200, "Buckets", loom_ui.Div("", children))
 }
 
-fun RenderIamPage(srv: S3Server, sess: ConsoleSession, notice: String) -> http.Response {
+fun RenderIamPage(srv: ConsoleContext, sess: auth.ConsoleSession, notice: String) -> http.Response {
 	let children: List[loom_ui.VNode] = [
 		RenderNav(sess),
 		loom_ui.El("h1", [], [loom_ui.Txt("IAM Access Keys")]),
@@ -509,7 +521,7 @@ fun RenderIamPage(srv: S3Server, sess: ConsoleSession, notice: String) -> http.R
 	ConsoleHtmlResponse(200, "IAM", loom_ui.Div("", children))
 }
 
-fun RenderHealAuditPage(srv: S3Server, sess: ConsoleSession, notice: String) -> http.Response {
+fun RenderHealAuditPage(srv: ConsoleContext, sess: auth.ConsoleSession, notice: String) -> http.Response {
 	let children: List[loom_ui.VNode] = [
 		RenderNav(sess),
 		loom_ui.El("h1", [], [loom_ui.Txt("Self-Heal & Audit Log")]),
@@ -602,14 +614,19 @@ fun RenderHealAuditPage(srv: S3Server, sess: ConsoleSession, notice: String) -> 
 }
 
 /// Dispatches all `/_console/*` Web Console requests with strict session + CSRF enforcement.
-pub fun HandleConsoleRequest(srv: S3Server, req: http.Request, rawPath: String, rawQuery: String) -> http.Response {
+pub fun HandleConsoleRequest(
+	srv: ConsoleContext,
+	req: http.Request,
+	rawPath: String,
+	rawQuery: String,
+) -> http.Response {
 	HandleConsoleRequestSecure(srv, req, rawPath, rawQuery, false)
 }
 
 /// Dispatches `/_console/*` Web Console requests; when `isSecure` is `true` (TLS 1.3 / TLCP),
 /// automatically appends the `Secure` attribute to `lin_s3_session` `Set-Cookie` headers.
 pub fun HandleConsoleRequestSecure(
-	srv: S3Server,
+	srv: ConsoleContext,
 	req: http.Request,
 	rawPath: String,
 	rawQuery: String,
@@ -617,7 +634,7 @@ pub fun HandleConsoleRequestSecure(
 ) -> http.Response {
 	let method = req.method.ToAsciiUpper()
 	let now = time.SystemTime.Now().UnixSeconds()
-	let host = LookupHeaderCI(req.headers, "host") ?? "127.0.0.1:9000"
+	let host = auth.LookupHeaderCI(req.headers, "host") ?? "127.0.0.1:9000"
 	let secureAttr = if isSecure { "; Secure" } else { "" }
 
 	// Public login routes
@@ -660,7 +677,7 @@ pub fun HandleConsoleRequestSecure(
 	// All mutating POST routes strictly require valid constant-time CSRF token.
 	if method == "POST" {
 		let form = ParseFormUrlEncoded(req.body)
-		let csrf = form.Get("csrf") ?? LookupHeaderCI(req.headers, "x-csrf-token") ?? ""
+		let csrf = form.Get("csrf") ?? auth.LookupHeaderCI(req.headers, "x-csrf-token") ?? ""
 		if !srv.iam.VerifyCsrf(sess, csrf) {
 			srv.iam.RecordAudit(sess.username, "ConsoleCsrfRejected", rawPath, "denied", "invalid csrf token")
 			return ConsoleHtmlResponse(403, "Forbidden", loom_ui.Badge("CSRF validation failed", .Danger))
@@ -679,7 +696,7 @@ pub fun HandleConsoleRequestSecure(
 			let bucket = (form.Get("bucket") ?? "").Trim()
 			match srv.store.CreateBucket(bucket) {
 				.Ok(_) => {
-					srv.RefreshGauges()
+					srv.onRefresh()
 					return RenderBucketsPage(srv, sess, bucket, host, "Bucket created: " + bucket)
 				}
 				.Err(e) => return RenderBucketsPage(srv, sess, "", host, "Error: " + e.message)
@@ -687,9 +704,9 @@ pub fun HandleConsoleRequestSecure(
 		}
 		if rawPath == "/_console/iam/create" {
 			let desc = form.Get("description") ?? ""
-			let role = IamRole.Parse(form.Get("role") ?? "read") ?? .Read
+			let role = auth.IamRole.Parse(form.Get("role") ?? "read") ?? .Read
 			let bucketsRaw = (form.Get("buckets") ?? "*").Trim()
-			let buckets = SplitByChar(bucketsRaw, b',')
+			let buckets = auth.SplitByChar(bucketsRaw, b',')
 			match srv.iam.CreateAccessKey(desc, role, buckets) {
 				.Ok(rec) => return RenderIamPage(srv, sess, "Created key " + rec.accessKey + " (secret shown once)")
 				.Err(e) => return RenderIamPage(srv, sess, "Error: " + e.message)
@@ -708,7 +725,7 @@ pub fun HandleConsoleRequestSecure(
 			if key.Len() > 0 {
 				match srv.store.HealObject(bucket, key) {
 					.Ok(rep) => {
-						_ = srv.metrics.healsTotal.Add(rep.healedShards as F64)
+						srv.onHeal(rep.healedShards)
 						srv.iam.RecordAudit(
 							sess.username,
 							"HealObject",
@@ -727,7 +744,7 @@ pub fun HandleConsoleRequestSecure(
 			}
 			match srv.store.HealBucket(bucket) {
 				.Ok(rep) => {
-					_ = srv.metrics.healsTotal.Add(rep.healedShards as F64)
+					srv.onHeal(rep.healedShards)
 					srv.iam.RecordAudit(
 						sess.username,
 						"HealBucket",
@@ -754,8 +771,8 @@ pub fun HandleConsoleRequestSecure(
 		return RenderOverviewPage(srv, sess)
 	}
 	if rawPath == "/_console/buckets" {
-		let q = ParseQueryPairs(rawQuery)
-		let b = GetQueryParam(q, "bucket") ?? ""
+		let q = auth.ParseQueryPairs(rawQuery)
+		let b = auth.GetQueryParam(q, "bucket") ?? ""
 		return RenderBucketsPage(srv, sess, b, host, "")
 	}
 	if rawPath == "/_console/iam" {

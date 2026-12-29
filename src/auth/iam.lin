@@ -1,6 +1,7 @@
 //! Multi-AccessKey IAM, Argon2id + optional TOTP console authentication, CSRF/session store,
 //! bucket visibility policies, and `storage_kit.WalWriter` append-only audit logging.
 
+import lin_s3.core as s3_core
 import argon2
 import auth_extra
 import std.crypto
@@ -14,7 +15,7 @@ import std.time
 import storage_kit
 
 const MAX_AUDIT_RING: I64 = 1000
-const MAX_WAL_RECORD_BYTES: I64 = 65536
+pub const MAX_WAL_RECORD_BYTES: I64 = 65536
 const CONSOLE_SESSION_TTL_SEC: I64 = 3600
 pub const MAX_CONSOLE_SESSIONS: I64 = 1024
 
@@ -107,9 +108,9 @@ pub struct IamBootstrapConfig {
 }
 
 const IAM_WAL_ENC_ENV: String = "aes256gcm-env"
-const IAM_WAL_ENC_ROOT: String = "aes256gcm-root"
+pub const IAM_WAL_ENC_ROOT: String = "aes256gcm-root"
 
-fun DeriveIamWalKey(masterKey: String, isEnvKey: Bool) -> List[U8] {
+pub fun DeriveIamWalKey(masterKey: String, isEnvKey: Bool) -> List[U8] {
 	let domain = if isEnvKey {
 		"lin-s3-iam-wal-env-v1:"
 	} else {
@@ -126,14 +127,14 @@ fun EncryptIamSecretHex(
 	op: String,
 	accessKey: String,
 	secretKey: String,
-) -> struct(String, String) ! S3Error {
+) -> struct(String, String) ! s3_core.S3Error {
 	let nonce = match rand.Bytes(12) {
 		.Ok(b) => b
-		.Err(e) => return .Err(S3Error.Internal("CSPRNG failed for IAM WAL nonce: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.Internal("CSPRNG failed for IAM WAL nonce: " + e.ToString()))
 	}
 	var cipher = match crypto.AesGcm.New(key) {
 		.Ok(c) => c
-		.Err(e) => return .Err(S3Error.Internal("IAM WAL AES-256-GCM init failed: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.Internal("IAM WAL AES-256-GCM init failed: " + e.ToString()))
 	}
 	defer {
 		cipher.Zeroize()
@@ -141,7 +142,7 @@ fun EncryptIamSecretHex(
 	let aad = op + "|" + accessKey
 	let ct = match cipher.Seal(nonce.AsSlice(), secretKey.Bytes(), aad.Bytes()) {
 		.Ok(b) => b
-		.Err(e) => return .Err(S3Error.Internal("IAM WAL encrypt failed: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.Internal("IAM WAL encrypt failed: " + e.ToString()))
 	}
 	.Ok(.(encoding.HexEncode(nonce.AsSlice()), encoding.HexEncode(ct.AsSlice())))
 }
@@ -152,18 +153,18 @@ fun DecryptIamSecretHex(
 	accessKey: String,
 	nonceHex: String,
 	ctHex: String,
-) -> String ! S3Error {
+) -> String ! s3_core.S3Error {
 	let nonce = match encoding.HexDecode(nonceHex) {
 		.Ok(b) => b
-		.Err(_) => return .Err(S3Error.Internal("iam.wal corrupt secret nonce hex"))
+		.Err(_) => return .Err(s3_core.S3Error.Internal("iam.wal corrupt secret nonce hex"))
 	}
 	let ct = match encoding.HexDecode(ctHex) {
 		.Ok(b) => b
-		.Err(_) => return .Err(S3Error.Internal("iam.wal corrupt secret ciphertext hex"))
+		.Err(_) => return .Err(s3_core.S3Error.Internal("iam.wal corrupt secret ciphertext hex"))
 	}
 	var cipher = match crypto.AesGcm.New(key) {
 		.Ok(c) => c
-		.Err(e) => return .Err(S3Error.Internal("IAM WAL AES-256-GCM init failed: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.Internal("IAM WAL AES-256-GCM init failed: " + e.ToString()))
 	}
 	defer {
 		cipher.Zeroize()
@@ -171,12 +172,16 @@ fun DecryptIamSecretHex(
 	let aad = op + "|" + accessKey
 	let pt = match cipher.Open(nonce.AsSlice(), ct.AsSlice(), aad.Bytes()) {
 		.Ok(b) => b
-		.Err(_) => return .Err(S3Error.Internal("iam.wal secret decryption/authentication failed (wrong key or tampered record)"))
+		.Err(_) => return .Err(s3_core.S3Error.Internal("iam.wal secret decryption/authentication failed (wrong key or tampered record)"))
 	}
 	.Ok(String.FromBytes(pt.AsSlice()))
 }
 
-fun EncodeIamCreateWalRecord(walKey: Slice[U8], walKeyMode: String, rec: AccessKeyRecord) -> String ! S3Error {
+pub fun EncodeIamCreateWalRecord(
+	walKey: Slice[U8],
+	walKeyMode: String,
+	rec: AccessKeyRecord,
+) -> String ! s3_core.S3Error {
 	let sealed = try EncryptIamSecretHex(walKey, "create", rec.accessKey, rec.secretKey)
 	let m: Map[String, json.Value] = [:]
 	m.Set("op", .Str("create"))
@@ -218,48 +223,51 @@ fun ReplayIamWalRecords(
 	hasEnvKey: Bool,
 	keys: Map[String, AccessKeyRecord],
 	revokedKeys: Map[String, Bool],
-) -> Unit ! S3Error {
+) -> Unit ! s3_core.S3Error {
 	let rec = match storage_kit.RecoverWalFile(iamWalPath, MAX_WAL_RECORD_BYTES) {
 		.Ok(r) => r
-		.Err(e) => return .Err(S3Error.Internal("iam.wal recovery failed: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.Internal("iam.wal recovery failed: " + e.ToString()))
 	}
 	if rec.corruptOffset >= 0 {
-		return .Err(S3Error.Internal("iam.wal corrupted at offset " + rec.corruptOffset.ToString() + ": " + rec.reason))
+		return .Err(s3_core.S3Error.Internal("iam.wal corrupted at offset " + rec.corruptOffset.ToString() + ": " + rec.reason))
 	}
 	if rec.truncatedTail {
-		return .Err(S3Error.Internal("iam.wal truncated tail detected: " + rec.reason))
+		return .Err(s3_core.S3Error.Internal("iam.wal truncated tail detected: " + rec.reason))
 	}
 	let parseOpts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 8 }
 	for entry in rec.records {
 		let line = String.FromBytes(entry.payload.AsSlice())
 		let root = match json.ParseWith(line, parseOpts) {
 			.Ok(v) => v
-			.Err(e) => return .Err(S3Error.Internal("iam.wal invalid JSON record: " + e.ToString()))
+			.Err(e) => return .Err(s3_core.S3Error.Internal("iam.wal invalid JSON record: " + e.ToString()))
 		}
 		let op = root.GetStr("op") ?? ""
 		let ak = root.GetStr("ak") ?? ""
 		if ak.Len() == 0 {
-			return .Err(S3Error.Internal("iam.wal record missing access key id"))
+			return .Err(s3_core.S3Error.Internal("iam.wal record missing access key id"))
 		}
 		if ak == rootUser {
-			return .Err(S3Error.Internal("iam.wal record must not mutate root access key"))
+			return .Err(s3_core.S3Error.Internal("iam.wal record must not mutate root access key"))
 		}
 		if op == "create" {
 			if revokedKeys.Has(ak) {
-				return .Err(S3Error.Internal("iam.wal attempts to resurrect revoked access key: " + ak))
+				return .Err(s3_core.S3Error.Internal("iam.wal attempts to resurrect revoked access key: " + ak))
 			}
 			let encMode = root.GetStr("enc") ?? ""
 			if encMode == IAM_WAL_ENC_ENV && !hasEnvKey {
-				return .Err(S3Error.BadRequest(
+				return .Err(s3_core.S3Error.BadRequest(
 					"InvalidConfig",
 					"iam.wal requires LIN_S3_IAM_WAL_KEY to decrypt persisted access keys",
 				))
 			}
 			if encMode != IAM_WAL_ENC_ENV && encMode != IAM_WAL_ENC_ROOT {
-				return .Err(S3Error.Internal("iam.wal unsupported secret encryption mode: " + encMode))
+				return .Err(s3_core.S3Error.Internal("iam.wal unsupported secret encryption mode: " + encMode))
 			}
 			if encMode == IAM_WAL_ENC_ROOT && hasEnvKey {
-				return .Err(S3Error.BadRequest("InvalidConfig", "iam.wal was encrypted with root key, not LIN_S3_IAM_WAL_KEY"))
+				return .Err(s3_core.S3Error.BadRequest(
+					"InvalidConfig",
+					"iam.wal was encrypted with root key, not LIN_S3_IAM_WAL_KEY",
+				))
 			}
 			let nonceHex = root.GetStr("nonce") ?? ""
 			let ctHex = root.GetStr("ct") ?? ""
@@ -267,7 +275,7 @@ fun ReplayIamWalRecords(
 			let roleStr = root.GetStr("role") ?? ""
 			let role = match IamRole.Parse(roleStr) {
 				.Some(r) => r
-				.None => return .Err(S3Error.Internal("iam.wal invalid role for " + ak))
+				.None => return .Err(s3_core.S3Error.Internal("iam.wal invalid role for " + ak))
 			}
 			let buckets: List[String] = []
 			if let .Some(arr) = root.GetArr("buckets") {
@@ -296,7 +304,7 @@ fun ReplayIamWalRecords(
 		} else if op == "set_enabled" {
 			let enabled = match root.GetBool("enabled") {
 				.Some(b) => b
-				.None => return .Err(S3Error.Internal("iam.wal set_enabled missing enabled flag"))
+				.None => return .Err(s3_core.S3Error.Internal("iam.wal set_enabled missing enabled flag"))
 			}
 			if !revokedKeys.Has(ak) {
 				if let .Some(existing) = keys.Get(ak) {
@@ -309,16 +317,16 @@ fun ReplayIamWalRecords(
 			revokedKeys.Set(ak, true)
 			_ = keys.Delete(ak)
 		} else {
-			return .Err(S3Error.Internal("iam.wal unknown operation: " + op))
+			return .Err(s3_core.S3Error.Internal("iam.wal unknown operation: " + op))
 		}
 	}
 	.Ok(.())
 }
 
-fun RandomHex(byteLen: I64) -> String ! S3Error {
+pub fun RandomHex(byteLen: I64) -> String ! s3_core.S3Error {
 	let raw = match rand.Bytes(byteLen) {
 		.Ok(b) => b
-		.Err(e) => return .Err(S3Error.Internal("CSPRNG failed: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.Internal("CSPRNG failed: " + e.ToString()))
 	}
 	.Ok(encoding.HexEncode(raw.AsSlice()))
 }
@@ -339,24 +347,24 @@ struct IamState {
 
 /// Thread-safe IAM, console session/CSRF, bucket policy, and WAL-backed audit/key manager.
 pub struct IamManager {
-	state: sync.RwLock[IamState]
-	auditWal: ?storage_kit.WalWriter
-	iamWal: ?storage_kit.WalWriter
-	walKeyBytes: List[U8]
-	walKeyMode: String
+	internal state: sync.RwLock[IamState]
+	internal auditWal: ?storage_kit.WalWriter
+	internal iamWal: ?storage_kit.WalWriter
+	internal walKeyBytes: List[U8]
+	internal walKeyMode: String
 }
 
 def IamManager {
 	/// Initializes `IamManager`. In `prod` mode, fails closed if `rootAccessKey` or `rootPassword`
 	/// (`>= 12` bytes) is not explicitly configured. Never uses hardcoded default passwords.
-	pub fun New(dataDir: String, cfg: IamBootstrapConfig) -> IamManager ! S3Error {
+	pub fun New(dataDir: String, cfg: IamBootstrapConfig) -> IamManager ! s3_core.S3Error {
 		let isProd = cfg.mode.ToAsciiLower() == "prod"
 		var rootUser = cfg.rootAccessKey.Trim()
 		var rootPass = cfg.rootPassword
 
 		if isProd {
 			if rootUser.Len() < 4 || rootPass.Len() < 12 {
-				return .Err(S3Error.BadRequest(
+				return .Err(s3_core.S3Error.BadRequest(
 					"InvalidConfig",
 					"prod mode requires LIN_S3_ROOT_USER (>=4 chars) and LIN_S3_ROOT_PASSWORD (>=12 chars)",
 				))
@@ -384,7 +392,7 @@ def IamManager {
 		let params = argon2.Params.New(.Argon2id, memKiB, iters, 1u32, 32u32)
 		let phc = match argon2.HashPasswordWithParams(rootPass, params) {
 			.Ok(h) => h
-			.Err(e) => return .Err(S3Error.Internal("Argon2id hashing failed: " + e.ToString()))
+			.Err(e) => return .Err(s3_core.S3Error.Internal("Argon2id hashing failed: " + e.ToString()))
 		}
 
 		var totpBytes: List[U8] = []
@@ -393,12 +401,12 @@ def IamManager {
 			match auth_extra.Base32Decode(cfg.totpSecretBase32.Trim()) {
 				.Ok(bs) => {
 					if bs.Len() < 10 {
-						return .Err(S3Error.BadRequest("InvalidConfig", "TOTP secret too short"))
+						return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "TOTP secret too short"))
 					}
 					totpBytes = bs
 					totpEnabled = true
 				}
-				.Err(e) => return .Err(S3Error.BadRequest("InvalidConfig", "invalid Base32 TOTP secret: " + e.ToString()))
+				.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "invalid Base32 TOTP secret: " + e.ToString()))
 			}
 		}
 
@@ -444,7 +452,7 @@ def IamManager {
 					if let .Some(aw) = walOpt {
 						_ = aw.Close()
 					}
-					return .Err(S3Error.Internal("iam.wal open failed: " + e.ToString()))
+					return .Err(s3_core.S3Error.Internal("iam.wal open failed: " + e.ToString()))
 				}
 			}
 			iamWalOpt = .Some(iw)
@@ -536,15 +544,15 @@ def IamManager {
 
 	/// Persists a single IAM mutation record to `<dataDir>/iam.wal` and fsyncs it before
 	/// returning so caller commits to memory only after durable WAL write succeeds.
-	fun AppendIamWal(self, line: String) -> Unit ! S3Error {
+	internal fun AppendIamWal(self, line: String) -> Unit ! s3_core.S3Error {
 		if let .Some(iw) = self.iamWal {
 			match iw.Append(line.Bytes()) {
 				.Ok(_) => {}
-				.Err(e) => return .Err(S3Error.Internal("iam.wal append failed: " + e.ToString()))
+				.Err(e) => return .Err(s3_core.S3Error.Internal("iam.wal append failed: " + e.ToString()))
 			}
 			match iw.Sync() {
 				.Ok(_) => {}
-				.Err(e) => return .Err(S3Error.Internal("iam.wal sync failed: " + e.ToString()))
+				.Err(e) => return .Err(s3_core.S3Error.Internal("iam.wal sync failed: " + e.ToString()))
 			}
 		}
 		.Ok(.())
@@ -556,7 +564,7 @@ def IamManager {
 		description: String,
 		role: IamRole,
 		allowedBuckets: List[String],
-	) -> AccessKeyRecord ! S3Error {
+	) -> AccessKeyRecord ! s3_core.S3Error {
 		let ak = "LS3K" + (try RandomHex(8)).ToAsciiUpper()
 		let sk = try RandomHex(20)
 		let scope = if allowedBuckets.Len() == 0 {
@@ -578,7 +586,7 @@ def IamManager {
 		var g = self.state.Write()
 		if g.Get().revokedKeys.Has(ak) || g.Get().keys.Has(ak) {
 			g.Unlock()
-			return .Err(S3Error.Conflict("EntityAlreadyExists", "generated access key collides with existing/revoked key"))
+			return .Err(s3_core.S3Error.Conflict("EntityAlreadyExists", "generated access key collides with existing/revoked key"))
 		}
 		match self.AppendIamWal(walLine) {
 			.Ok(_) => {}
@@ -594,19 +602,19 @@ def IamManager {
 	}
 
 	/// Enables or disables a non-root AccessKey and persists the state change to `iam.wal`.
-	pub fun SetAccessKeyEnabled(self, accessKey: String, enabled: Bool) -> Unit ! S3Error {
+	pub fun SetAccessKeyEnabled(self, accessKey: String, enabled: Bool) -> Unit ! s3_core.S3Error {
 		var g = self.state.Write()
 		let st = g.Get()
 		let rec = match st.keys.Get(accessKey) {
 			.Some(r) => r
 			.None => {
 				g.Unlock()
-				return .Err(S3Error.BadRequest("NoSuchEntity", "access key not found"))
+				return .Err(s3_core.S3Error.BadRequest("NoSuchEntity", "access key not found"))
 			}
 		}
 		if rec.isRoot {
 			g.Unlock()
-			return .Err(S3Error.AccessDenied("cannot disable root access key"))
+			return .Err(s3_core.S3Error.AccessDenied("cannot disable root access key"))
 		}
 		match self.AppendIamWal(EncodeIamToggleWalRecord(accessKey, enabled)) {
 			.Ok(_) => {}
@@ -634,19 +642,19 @@ def IamManager {
 	}
 
 	/// Permanently revokes and deletes a non-root AccessKey and appends a tombstone to `iam.wal`.
-	pub fun RevokeAccessKey(self, accessKey: String) -> Unit ! S3Error {
+	pub fun RevokeAccessKey(self, accessKey: String) -> Unit ! s3_core.S3Error {
 		var g = self.state.Write()
 		let st = g.Get()
 		let rec = match st.keys.Get(accessKey) {
 			.Some(r) => r
 			.None => {
 				g.Unlock()
-				return .Err(S3Error.BadRequest("NoSuchEntity", "access key not found"))
+				return .Err(s3_core.S3Error.BadRequest("NoSuchEntity", "access key not found"))
 			}
 		}
 		if rec.isRoot {
 			g.Unlock()
-			return .Err(S3Error.AccessDenied("cannot revoke root access key"))
+			return .Err(s3_core.S3Error.AccessDenied("cannot revoke root access key"))
 		}
 		match self.AppendIamWal(EncodeIamRevokeWalRecord(accessKey)) {
 			.Ok(_) => {}
@@ -665,7 +673,7 @@ def IamManager {
 	/// Returns all IAM AccessKey records sorted by accessKey ID (secrets masked by console).
 	pub fun ListAccessKeys(self) -> List[AccessKeyRecord] {
 		var g = self.state.Read()
-		let names = SortStringList(g.Get().keys.Keys())
+		let names = s3_core.SortStringList(g.Get().keys.Keys())
 		let out = List[AccessKeyRecord].WithCapacity(names.Len())
 		for n in names {
 			if let .Some(r) = g.Get().keys.Get(n) {
@@ -677,8 +685,8 @@ def IamManager {
 	}
 
 	/// Sets bucket visibility (`Private` or `PublicRead`).
-	pub fun SetBucketVisibility(self, bucket: String, vis: BucketVisibility) -> Unit ! S3Error {
-		try ValidateBucketName(bucket)
+	pub fun SetBucketVisibility(self, bucket: String, vis: BucketVisibility) -> Unit ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		var g = self.state.Write()
 		g.Get().bucketVisibility.Set(bucket, vis)
 		g.Unlock()
@@ -703,7 +711,7 @@ def IamManager {
 		password: String,
 		totpCode: String,
 		nowUnix: I64,
-	) -> ConsoleSession ! S3Error {
+	) -> ConsoleSession ! s3_core.S3Error {
 		var g = self.state.Read()
 		let rootUser = g.Get().rootAccessKey
 		let phc = g.Get().rootPasswordPhc
@@ -718,7 +726,7 @@ def IamManager {
 		}
 		if !userOk || !passOk {
 			self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "invalid credentials")
-			return .Err(S3Error.AccessDenied("invalid username or password"))
+			return .Err(s3_core.S3Error.AccessDenied("invalid username or password"))
 		}
 		if totpEnabled {
 			let trimmedCode = totpCode.Trim()
@@ -736,7 +744,7 @@ def IamManager {
 			}
 			if matchedStep < 0 {
 				self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "invalid TOTP")
-				return .Err(S3Error.AccessDenied("invalid TOTP code"))
+				return .Err(s3_core.S3Error.AccessDenied("invalid TOTP code"))
 			}
 			var twg = self.state.Write()
 			let replayed = matchedStep <= twg.Get().lastTotpStep
@@ -746,7 +754,7 @@ def IamManager {
 			twg.Unlock()
 			if replayed {
 				self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "replayed TOTP")
-				return .Err(S3Error.AccessDenied("TOTP code already used"))
+				return .Err(s3_core.S3Error.AccessDenied("TOTP code already used"))
 			}
 		}
 
@@ -836,7 +844,7 @@ def IamManager {
 	pub fun RecordAudit(self, actor: String, action: String, resource: String, outcome: String, detail: String) {
 		let now = time.SystemTime.Now().UnixSeconds()
 		let ev = AuditEvent{
-			timestampIso: FormatIso8601Utc(now)
+			timestampIso: s3_core.FormatIso8601Utc(now)
 			actor: actor
 			action: action
 			resource: resource

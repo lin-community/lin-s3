@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import lin_s3.auth
 import std.fs
 import std.http
 import std.path
@@ -99,16 +100,16 @@ fun TestIamWalPersistenceAndTamperRejection(t: ^testing.Test) {
 	iam1b.Close()
 
 	// 2. Append a valid-CRC32C frame trying to resurrect kRevoked -> MUST fail closed!
-	let walReopen = match storage_kit.WalWriter.Open(walPath1, MAX_WAL_RECORD_BYTES) {
+	let walReopen = match storage_kit.WalWriter.Open(walPath1, auth.MAX_WAL_RECORD_BYTES) {
 		.Ok(w) => w
 		.Err(e) => {
 			t.Fail("WalWriter.Open failed: " + e.ToString())
 			return
 		}
 	}
-	let fakeCreate = EncodeIamCreateWalRecord(
-		DeriveIamWalKey("RootPass123456!", false).AsSlice(),
-		IAM_WAL_ENC_ROOT,
+	let fakeCreate = auth.EncodeIamCreateWalRecord(
+		auth.DeriveIamWalKey("RootPass123456!", false).AsSlice(),
+		auth.IAM_WAL_ENC_ROOT,
 		kRevoked,
 	)
 	match fakeCreate {
@@ -473,7 +474,7 @@ fun TestTls13MtlsS3ApiHotSwapAndSecureConsoleCookie(t: ^testing.Test) {
 	t.Assert(rLogin.Contains("; Secure"))
 
 	let plainLogin = s3.HandleRequest(http.Request.New("POST", "/_console/login").WithBody(loginBody))
-	let plainCookie = LookupHeaderCI(plainLogin.headers, "set-cookie") ?? ""
+	let plainCookie = auth.LookupHeaderCI(plainLogin.headers, "set-cookie") ?? ""
 	t.Assert(!plainCookie.Contains("Secure"))
 
 	// 6. Missing client cert & untrusted client cert MUST both be rejected by mTLS server!

@@ -1,9 +1,11 @@
 //! S3 Multipart Upload staging manager (`Initiate`, `UploadPart`, `Complete`, `Abort`)
 //! using UUIDv7 upload IDs, atomic part staging, strict XML validation, and bounded RS commit.
 
+import lin_s3.core as s3_core
 import std.fs
 import std.hash
 import std.path
+import std.strings
 import std.sync
 import std.time
 import uuid
@@ -39,27 +41,27 @@ pub struct MultipartUpload {
 
 /// Thread-safe S3 Multipart Upload staging manager backed by `<dataDir>/.multipart/`.
 pub struct MultipartManager {
-	stagingDir: String
-	uploads: sync.RwLock[Map[String, MultipartUpload]]
+	internal stagingDir: String
+	internal uploads: sync.RwLock[Map[String, MultipartUpload]]
 }
 
-fun ValidateUploadId(uploadId: String) -> Unit ! S3Error {
+fun ValidateUploadId(uploadId: String) -> Unit ! s3_core.S3Error {
 	if uploadId.Len() < 8 || uploadId.Len() > 64 {
-		return .Err(S3Error.NoSuchUpload(uploadId))
+		return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 	}
 	var i: I64 = 0
 	for i < uploadId.Len() {
 		let b = uploadId.ByteAt(i)
 		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-'
 		if !ok {
-			return .Err(S3Error.NoSuchUpload(uploadId))
+			return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 		}
 		i += 1
 	}
 	.Ok(.())
 }
 
-fun NormalizeEtagToken(raw: String) -> String {
+pub fun NormalizeEtagToken(raw: String) -> String {
 	let t = raw.Trim()
 	if t.Len() >= 2 && t.ByteAt(0) == b'"' && t.ByteAt(t.Len() - 1) == b'"' {
 		return t.Slice(1, t.Len() - 1)
@@ -68,45 +70,45 @@ fun NormalizeEtagToken(raw: String) -> String {
 }
 
 /// Parses an S3 `<CompleteMultipartUpload>` XML request body strictly via `xml.XmlDoc.Parse`.
-pub fun ParseCompleteMultipartXml(body: String) -> List[CompletedPartSpec] ! S3Error {
+pub fun ParseCompleteMultipartXml(body: String) -> List[CompletedPartSpec] ! s3_core.S3Error {
 	let doc = match xml.XmlDoc.Parse(body) {
 		.Ok(d) => d
-		.Err(e) => return .Err(S3Error.BadRequest("MalformedXML", "invalid CompleteMultipartUpload XML: " + e.ToString()))
+		.Err(e) => return .Err(s3_core.S3Error.BadRequest("MalformedXML", "invalid CompleteMultipartUpload XML: " + e.ToString()))
 	}
 	let rootIdx = doc.RootIndex()
 	if rootIdx < 0 as I32 {
-		return .Err(S3Error.BadRequest("MalformedXML", "missing CompleteMultipartUpload root element"))
+		return .Err(s3_core.S3Error.BadRequest("MalformedXML", "missing CompleteMultipartUpload root element"))
 	}
 	let partNodes = doc.FindChildren(rootIdx, "Part")
 	if partNodes.Len() == 0 {
-		return .Err(S3Error.BadRequest("MalformedXML", "CompleteMultipartUpload contains no Part entries"))
+		return .Err(s3_core.S3Error.BadRequest("MalformedXML", "CompleteMultipartUpload contains no Part entries"))
 	}
 	if partNodes.Len() > MAX_MULTIPART_PARTS {
-		return .Err(S3Error.BadRequest("InvalidPart", "too many parts in CompleteMultipartUpload"))
+		return .Err(s3_core.S3Error.BadRequest("InvalidPart", "too many parts in CompleteMultipartUpload"))
 	}
 	let out = List[CompletedPartSpec].WithCapacity(partNodes.Len())
 	var prevPartNum: I64 = 0
 	for pnIdx in partNodes {
 		let numNode = match doc.FindChild(pnIdx, "PartNumber") {
 			.Some(idx) => idx
-			.None => return .Err(S3Error.BadRequest("MalformedXML", "Part missing PartNumber"))
+			.None => return .Err(s3_core.S3Error.BadRequest("MalformedXML", "Part missing PartNumber"))
 		}
 		let etagNode = match doc.FindChild(pnIdx, "ETag") {
 			.Some(idx) => idx
-			.None => return .Err(S3Error.BadRequest("MalformedXML", "Part missing ETag"))
+			.None => return .Err(s3_core.S3Error.BadRequest("MalformedXML", "Part missing ETag"))
 		}
 		let numStr = doc.TextContent(numNode).Trim()
-		let partNum = ParseFixedDigits(numStr, 0, numStr.Len()) ?? -1
+		let partNum = s3_core.ParseFixedDigits(numStr, 0, numStr.Len()) ?? -1
 		if partNum < 1 || partNum > MAX_MULTIPART_PARTS {
-			return .Err(S3Error.BadRequest("InvalidPart", "invalid PartNumber: " + numStr))
+			return .Err(s3_core.S3Error.BadRequest("InvalidPart", "invalid PartNumber: " + numStr))
 		}
 		if partNum <= prevPartNum {
-			return .Err(S3Error.BadRequest("InvalidPartOrder", "parts must be listed in ascending PartNumber order"))
+			return .Err(s3_core.S3Error.BadRequest("InvalidPartOrder", "parts must be listed in ascending PartNumber order"))
 		}
 		prevPartNum = partNum
 		let etagStr = NormalizeEtagToken(doc.TextContent(etagNode))
 		if etagStr.Len() == 0 {
-			return .Err(S3Error.BadRequest("InvalidPart", "empty ETag for part " + partNum.ToString()))
+			return .Err(s3_core.S3Error.BadRequest("InvalidPart", "empty ETag for part " + partNum.ToString()))
 		}
 		out.Push(CompletedPartSpec{ partNumber: partNum; etag: etagStr })
 	}
@@ -115,11 +117,11 @@ pub fun ParseCompleteMultipartXml(body: String) -> List[CompletedPartSpec] ! S3E
 
 def MultipartManager {
 	/// Initializes the multipart upload staging directory under `<dataDir>/.multipart`.
-	pub fun Open(dataDir: String) -> MultipartManager ! S3Error {
+	pub fun Open(dataDir: String) -> MultipartManager ! s3_core.S3Error {
 		let dir = path.Path.New(dataDir).Join(".multipart").AsString()
 		match fs.EnsureDir(dir) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(S3Error.Internal("failed to create multipart staging dir: " + e.ToString()))
+			.Err(e) => return .Err(s3_core.S3Error.Internal("failed to create multipart staging dir: " + e.ToString()))
 		}
 		let empty: Map[String, MultipartUpload] = [:]
 		.Ok(MultipartManager{
@@ -128,11 +130,11 @@ def MultipartManager {
 		})
 	}
 
-	fun UploadDir(self, uploadId: String) -> String {
+	internal fun UploadDir(self, uploadId: String) -> String {
 		path.Path.New(self.stagingDir).Join(uploadId).AsString()
 	}
 
-	fun PartPath(self, uploadId: String, partNumber: I64) -> String {
+	internal fun PartPath(self, uploadId: String, partNumber: I64) -> String {
 		path.Path
 			.New(self.UploadDir(uploadId))
 			.Join("part-" + partNumber.ToString() + ".bin")
@@ -146,15 +148,15 @@ def MultipartManager {
 		bucket: String,
 		key: String,
 		opts: PutObjectOptions,
-	) -> String ! S3Error {
-		try ValidateBucketName(bucket)
+	) -> String ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
 		try ValidateObjectKey(key)
 		_ = try store.HeadBucket(bucket)
 
 		let uploadId = uuid.NewV7().ToString()
 		match fs.EnsureDir(self.UploadDir(uploadId)) {
 			.Ok(_) => {}
-			.Err(e) => return .Err(S3Error.Internal("failed to create upload staging dir: " + e.ToString()))
+			.Err(e) => return .Err(s3_core.S3Error.Internal("failed to create upload staging dir: " + e.ToString()))
 		}
 		let upload = MultipartUpload{
 			uploadId: uploadId
@@ -181,13 +183,13 @@ def MultipartManager {
 		uploadId: String,
 		partNumber: I64,
 		data: List[U8],
-	) -> String ! S3Error {
+	) -> String ! s3_core.S3Error {
 		try ValidateUploadId(uploadId)
 		if partNumber < 1 || partNumber > MAX_MULTIPART_PARTS {
-			return .Err(S3Error.BadRequest("InvalidArgument", "partNumber must be 1..10000"))
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "partNumber must be 1..10000"))
 		}
 		if data.Len() > MAX_OBJECT_BYTES {
-			return .Err(S3Error.BadRequest("EntityTooLarge", "part exceeds max size"))
+			return .Err(s3_core.S3Error.BadRequest("EntityTooLarge", "part exceeds max size"))
 		}
 
 		var rg = self.uploads.Read()
@@ -195,10 +197,10 @@ def MultipartManager {
 		rg.Unlock()
 		let up = match upOpt {
 			.Some(u) => u
-			.None => return .Err(S3Error.NoSuchUpload(uploadId))
+			.None => return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 		}
 		if up.bucket != bucket || up.key != key {
-			return .Err(S3Error.NoSuchUpload(uploadId))
+			return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 		}
 
 		try AtomicWriteBytes(self.PartPath(uploadId, partNumber), data.AsSlice())
@@ -211,7 +213,7 @@ def MultipartManager {
 			wg.Get().Set(uploadId, cur)
 		} else {
 			wg.Unlock()
-			return .Err(S3Error.NoSuchUpload(uploadId))
+			return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 		}
 		wg.Unlock()
 		.Ok(quotedEtag)
@@ -225,10 +227,10 @@ def MultipartManager {
 		key: String,
 		uploadId: String,
 		requestedParts: List[CompletedPartSpec],
-	) -> ObjectMeta ! S3Error {
+	) -> ObjectMeta ! s3_core.S3Error {
 		try ValidateUploadId(uploadId)
 		if requestedParts.Len() == 0 {
-			return .Err(S3Error.BadRequest("MalformedXML", "CompleteMultipartUpload requires at least one part"))
+			return .Err(s3_core.S3Error.BadRequest("MalformedXML", "CompleteMultipartUpload requires at least one part"))
 		}
 
 		var rg = self.uploads.Read()
@@ -236,10 +238,10 @@ def MultipartManager {
 		rg.Unlock()
 		let up = match upOpt {
 			.Some(u) => u
-			.None => return .Err(S3Error.NoSuchUpload(uploadId))
+			.None => return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 		}
 		if up.bucket != bucket || up.key != key {
-			return .Err(S3Error.NoSuchUpload(uploadId))
+			return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 		}
 
 		// Verify all requested parts exist, ETags match, and total size fits within MAX_OBJECT_BYTES.
@@ -248,13 +250,13 @@ def MultipartManager {
 		for spec in requestedParts {
 			let staged = match up.parts.Get(spec.partNumber) {
 				.Some(p) => p
-				.None => return .Err(S3Error.BadRequest("InvalidPart", "part not found: " + spec.partNumber.ToString()))
+				.None => return .Err(s3_core.S3Error.BadRequest("InvalidPart", "part not found: " + spec.partNumber.ToString()))
 			}
 			if staged.etag != spec.etag {
-				return .Err(S3Error.BadRequest("InvalidPart", "ETag mismatch for part " + spec.partNumber.ToString()))
+				return .Err(s3_core.S3Error.BadRequest("InvalidPart", "ETag mismatch for part " + spec.partNumber.ToString()))
 			}
 			if MAX_OBJECT_BYTES - totalSize < staged.size {
-				return .Err(S3Error.BadRequest("EntityTooLarge", "assembled multipart object exceeds max size"))
+				return .Err(s3_core.S3Error.BadRequest("EntityTooLarge", "assembled multipart object exceeds max size"))
 			}
 			totalSize += staged.size
 			hashConcat.Append(staged.etag)
@@ -264,7 +266,7 @@ def MultipartManager {
 		for spec in requestedParts {
 			let partBytes = match fs.ReadBytes(self.PartPath(uploadId, spec.partNumber)) {
 				.Ok(bs) => bs
-				.Err(e) => return .Err(S3Error.Internal("failed to read staged part: " + e.ToString()))
+				.Err(e) => return .Err(s3_core.S3Error.Internal("failed to read staged part: " + e.ToString()))
 			}
 			combined.AppendSlice(partBytes.AsSlice())
 		}
@@ -288,7 +290,7 @@ def MultipartManager {
 	}
 
 	/// Aborts a multipart upload (`DELETE /<bucket>/<key>?uploadId=ID`) and deletes staged parts.
-	pub fun Abort(self, bucket: String, key: String, uploadId: String) -> Unit ! S3Error {
+	pub fun Abort(self, bucket: String, key: String, uploadId: String) -> Unit ! s3_core.S3Error {
 		try ValidateUploadId(uploadId)
 		var wg = self.uploads.Write()
 		let upOpt = wg.Get().Get(uploadId)
@@ -296,13 +298,13 @@ def MultipartManager {
 			.Some(up) => {
 				if up.bucket != bucket || up.key != key {
 					wg.Unlock()
-					return .Err(S3Error.NoSuchUpload(uploadId))
+					return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 				}
 				_ = wg.Get().Delete(uploadId)
 			}
 			.None => {
 				wg.Unlock()
-				return .Err(S3Error.NoSuchUpload(uploadId))
+				return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 			}
 		}
 		wg.Unlock()

@@ -749,10 +749,12 @@ def ErasureStore {
 		_ = try self.HeadBucket(bucket)
 		let now = time.SystemTime.Now().UnixSeconds()
 		// Enforce WORM Object Lock immutability on overwrite (covers both direct PUT and Multipart Complete).
+		var oldEtag = ""
 		if let .Ok(existing) = self.HeadObject(bucket, key) {
 			if existing.retainUntilUnix > now {
 				return .Err(s3_core.S3Error.AccessDenied("object is protected by WORM Object Lock retention until " + s3_core.FormatIso8601Utc(existing.retainUntilUnix)))
 			}
+			oldEtag = existing.etag
 		}
 
 		let size = data.Len()
@@ -800,7 +802,11 @@ def ErasureStore {
 			"\"" + hash.Sha256Hex(dataSlice) + "\""
 		}
 		let crc32c = storage.Crc32c(dataSlice)
-		self.CommitPreparedShards(bucket, key, size, shardSize, shardLists, ct, etag, crc32c, opts, now)
+		let meta = try self.CommitPreparedShards(bucket, key, size, shardSize, shardLists, ct, etag, crc32c, opts, now)
+		if oldEtag.Len() > 0 && oldEtag != meta.etag {
+			_ = fs.Remove(self.StagedObjectPath(bucket, key, oldEtag))
+		}
+		.Ok(meta)
 	}
 
 	/// Streaming-friendly multipart commit: reads staged `partPaths` sequentially directly into the
@@ -825,10 +831,12 @@ def ErasureStore {
 		_ = try self.HeadBucket(bucket)
 		let now = time.SystemTime.Now().UnixSeconds()
 		// Enforce WORM Object Lock immutability on overwrite.
+		var oldEtag = ""
 		if let .Ok(existing) = self.HeadObject(bucket, key) {
 			if existing.retainUntilUnix > now {
 				return .Err(s3_core.S3Error.AccessDenied("object is protected by WORM Object Lock retention until " + s3_core.FormatIso8601Utc(existing.retainUntilUnix)))
 			}
+			oldEtag = existing.etag
 		}
 
 		let shardSize = if totalSize == 0 {
@@ -912,7 +920,11 @@ def ErasureStore {
 		} else {
 			"\"" + shaHasher.FinishHex() + "\""
 		}
-		self.CommitPreparedShards(bucket, key, totalSize, shardSize, shardLists, ct, etag, crc32c, opts, now)
+		let meta = try self.CommitPreparedShards(bucket, key, totalSize, shardSize, shardLists, ct, etag, crc32c, opts, now)
+		if oldEtag.Len() > 0 && oldEtag != meta.etag {
+			_ = fs.Remove(self.StagedObjectPath(bucket, key, oldEtag))
+		}
+		.Ok(meta)
 	}
 
 	internal fun LoadMetaFromAnyDisk(self, bucket: String, key: String) -> ObjectMeta ! s3_core.S3Error {
@@ -1057,9 +1069,29 @@ def ErasureStore {
 		path.Path.New(self.dataDir).Join(".staged").Join(tag + ".obj").AsString()
 	}
 
+	internal fun AllShardsHealthy(self, bucket: String, key: String, meta: ObjectMeta) -> Bool {
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			let sp = self.ShardPath(s, bucket, key)
+			match fs.ReadBytes(sp) {
+				.Ok(raw) => {
+					if raw.Len() != meta.shardSize || hash.Sha256Hex(raw.AsSlice()) != meta.shardSha256[s] {
+						return false
+					}
+				}
+				.Err(_) => return false
+			}
+			s += 1
+		}
+		true
+	}
+
 	/// Ensures an immutable, integrity-verified on-disk file exists for `(bucket, key)` so
 	/// `smart-http` can transmit full GET and `206` Range responses via kernel zero-copy
 	/// `SendFile` / `SendFileRange` without re-reading or duplicating full object buffers on the heap.
+	///
+	/// Always verifies erasure shard health and staged-file CRC32C before serving a cached staged
+	/// file so missing shards or 1-byte bit-rot on disk are immediately caught and auto-healed.
 	pub fun StageObjectFile(self, bucket: String, key: String, autoHeal: Bool) -> StagedObjectFile ! s3_core.S3Error {
 		try s3_core.ValidateBucketName(bucket)
 		try ValidateObjectKey(key)
@@ -1067,17 +1099,28 @@ def ErasureStore {
 		let meta = try self.HeadObject(bucket, key)
 		let stagedPath = self.StagedObjectPath(bucket, key, meta.etag)
 		if let .Ok(st) = fs.Stat(stagedPath) {
-			if st.isFile && st.size == meta.size {
-				return .Ok(StagedObjectFile{
-					path: stagedPath
-					meta: meta
-					reconstructed: false
-					healedShards: 0
-					cacheHit: true
-				})
+			if st.isFile && st.size == meta.size && self.AllShardsHealthy(bucket, key, meta) {
+				if let .Ok(stagedBytes) = fs.ReadBytes(stagedPath) {
+					if stagedBytes.Len() == meta.size && storage.Crc32c(stagedBytes.AsSlice()) == meta.crc32c {
+						return .Ok(StagedObjectFile{
+							path: stagedPath
+							meta: meta
+							reconstructed: false
+							healedShards: 0
+							cacheHit: true
+						})
+					}
+				}
 			}
 		}
-		let readRes = try self.GetObject(bucket, key, autoHeal)
+		let readRes = match self.GetObject(bucket, key, autoHeal) {
+			.Ok(r) => r
+			.Err(e) => {
+				// Fail closed: remove any stale staged copy if erasure quorum is lost.
+				_ = fs.Remove(stagedPath)
+				return .Err(e)
+			}
+		}
 		let finalPath = self.StagedObjectPath(bucket, key, readRes.meta.etag)
 		try AtomicWriteBytes(finalPath, readRes.data.AsSlice())
 		.Ok(StagedObjectFile{
@@ -1094,12 +1137,20 @@ def ErasureStore {
 		var rep = HealReport{ scannedObjects: 1 }
 		match self.GetObject(bucket, key, true) {
 			.Ok(res) => {
-				// Also heal any missing metadata files even when all 6 shards were intact.
+				// Also heal any missing or corrupt metadata files even when all 6 shards were intact.
 				let metaJson = EncodeObjectMetaJson(res.meta)
 				var s: I64 = 0
 				for s < RS_TOTAL_SHARDS {
 					let mp = self.MetaPath(s, bucket, key)
-					if !fs.Exists(mp) {
+					var metaOk = false
+					if let .Ok(raw) = fs.ReadText(mp) {
+						if let .Ok(parsed) = DecodeObjectMetaJson(raw) {
+							if parsed.etag == res.meta.etag && parsed.size == res.meta.size {
+								metaOk = true
+							}
+						}
+					}
+					if !metaOk {
 						_ = AtomicWriteText(mp, metaJson)
 					}
 					s += 1

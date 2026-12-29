@@ -222,21 +222,34 @@ pub fun HasQueryParam(pairs: List[struct(String, String)], key: String) -> Bool 
 }
 
 fun CanonicalQueryString(pairs: List[struct(String, String)], excludeKey: String) -> String {
-	let encoded: List[String] = []
+	let encoded: List[struct(String, String)] = []
 	for p in pairs {
 		if excludeKey.Len() > 0 && p.0 == excludeKey {
 			continue
 		}
-		encoded.Push(SigV4UriEncode(p.0, true) + "=" + SigV4UriEncode(p.1, true))
+		encoded.Push(.(SigV4UriEncode(p.0, true), SigV4UriEncode(p.1, true)))
 	}
-	let sorted = s3_core.SortStringList(encoded)
+	// AWS SigV4 requires sorting by URI-encoded parameter name first, then value.
+	var idx: I64 = 1
+	for idx < encoded.Len() {
+		let cur = encoded[idx]
+		var j = idx
+		for j > 0 && (encoded[j - 1].0 > cur.0 || (encoded[j - 1].0 == cur.0 && encoded[j - 1].1 > cur.1)) {
+			encoded[j] = encoded[j - 1]
+			j -= 1
+		}
+		encoded[j] = cur
+		idx += 1
+	}
 	let sb = StringBuilder.New()
 	var i: I64 = 0
-	for i < sorted.Len() {
+	for i < encoded.Len() {
 		if i > 0 {
 			sb.AppendByte(b'&')
 		}
-		sb.Append(sorted[i])
+		sb.Append(encoded[i].0)
+		sb.AppendByte(b'=')
+		sb.Append(encoded[i].1)
 		i += 1
 	}
 	sb.Build()
@@ -322,12 +335,17 @@ fun BuildCanonicalRequest(
 
 	let canonHdrs = StringBuilder.New()
 	let signedHdrsJoined = StringBuilder.New()
+	let seenSigned: Map[String, Bool] = [:]
 	var i: I64 = 0
 	for i < signedHeadersList.Len() {
 		let hName = signedHeadersList[i].Trim().ToAsciiLower()
 		if hName.Len() == 0 {
 			return .Err(s3_core.S3Error.SignatureMismatch("empty signed header name"))
 		}
+		if seenSigned.Has(hName) {
+			return .Err(s3_core.S3Error.SignatureMismatch("duplicate signed header: " + hName))
+		}
+		seenSigned.Set(hName, true)
 		let hVal = match LookupHeaderCI(headers, hName) {
 			.Some(v) => NormalizeHeaderValue(v)
 			.None => return .Err(s3_core.S3Error.SignatureMismatch("missing signed header: " + hName))
@@ -439,6 +457,19 @@ pub fun VerifySigV4Header(
 	}
 
 	let signedList = SplitByChar(signedHdrsStr, b';')
+	var hasSignedHost = false
+	var hasSignedAmzDate = false
+	for sh in signedList {
+		let lowerSh = sh.Trim().ToAsciiLower()
+		if lowerSh == "host" {
+			hasSignedHost = true
+		} else if lowerSh == "x-amz-date" {
+			hasSignedAmzDate = true
+		}
+	}
+	if !hasSignedHost || !hasSignedAmzDate {
+		return .Err(s3_core.S3Error.SignatureMismatch("SigV4 SignedHeaders must include host and x-amz-date"))
+	}
 	let canonReq = try BuildCanonicalRequest(method, rawPath, queryPairs, "", headers, signedList, payloadHash)
 	let scope = dateStamp + "/" + region + "/s3/aws4_request"
 	let stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hash.Sha256Hex(canonReq.Bytes())
@@ -514,6 +545,15 @@ pub fun VerifyPresignedUrl(
 	}
 
 	let signedList = SplitByChar(signedHdrsStr, b';')
+	var hasSignedHost = false
+	for sh in signedList {
+		if sh.Trim().ToAsciiLower() == "host" {
+			hasSignedHost = true
+		}
+	}
+	if !hasSignedHost {
+		return .Err(s3_core.S3Error.SignatureMismatch("presigned X-Amz-SignedHeaders must include host"))
+	}
 	let canonReq = try BuildCanonicalRequest(
 		method,
 		rawPath,

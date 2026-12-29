@@ -13,10 +13,10 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "asn1"
 git = "https://github.com/lin-community/asn1.git"
-requested = "version:^0.1.3"
-rev = "ba7c6657297072c83baa2d3c2de7c0dac88cc5c6"
+requested = "version:>=0.1.0"
+rev = "509dfb33d5eeba5c75b6cf10b6e5f6eb0ae073cf"
 pkg = "lin-community/asn1"
-version = "0.1.3"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -77,10 +77,10 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "gm"
 git = "https://github.com/lin-community/gm.git"
-requested = "version:^0.3.0"
-rev = "e72d4b27ac9a2ad5370f7d7fa466d8191ade6743"
+requested = "version:>=0.3.0"
+rev = "90c4305a8588a0ab240f0ba8c34f8832bc88b876"
 pkg = "lin-community/gm"
-version = "0.3.1"
+version = "0.3.2"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]

@@ -6,7 +6,6 @@
 
 import std.fs
 import std.net
-import std.os
 import std.strings
 import std.testing
 import std.time
@@ -114,11 +113,15 @@ fun TestLinS3MemoryLimitParserAndApply(t: ^testing.Test) {
 @Test
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 fun TestLinS3ZeroCopySendFileRangeAndVectoredHandoff(t: ^testing.Test) {
-	let dataDir = os.TempDir() + "/lin-s3-zerocopy-test-" + time.NowNanos().ToString()
-	t.AssertOk(fs.EnsureDir(dataDir))
+	let prevLimit = CurrentMemoryLimit()
 	defer {
-		_ = fs.RemoveAll(dataDir)
+		_ = ApplyMemoryLimit(if prevLimit == MEMORY_LIMIT_UNLIMITED {
+			"off"
+		} else {
+			prevLimit.ToString()
+		})
 	}
+	let dataDir = t.TempDir()
 
 	let s3 = t.AssertOk(S3Server.New(S3ServerConfig{
 		dataDir: dataDir

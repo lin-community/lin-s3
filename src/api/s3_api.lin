@@ -272,7 +272,7 @@ fun XmlResponse(status: I64, body: String, requestId: String) -> http.Response {
 	let hdrs: Map[String, String] = [:]
 	hdrs.Set("Content-Type", "application/xml; charset=utf-8")
 	hdrs.Set("x-amz-request-id", requestId)
-	hdrs.Set("Server", "lin-s3/0.3.0")
+	hdrs.Set("Server", "lin-s3/0.3.2")
 	http.Response{
 		status: status
 		statusText: s3_core.ReasonText(status)
@@ -288,7 +288,7 @@ pub fun ErrorXmlResponse(err: s3_core.S3Error, requestId: String) -> http.Respon
 fun EmptyResponse(status: I64, requestId: String) -> http.Response {
 	let hdrs: Map[String, String] = [:]
 	hdrs.Set("x-amz-request-id", requestId)
-	hdrs.Set("Server", "lin-s3/0.3.0")
+	hdrs.Set("Server", "lin-s3/0.3.2")
 	http.Response{
 		status: status
 		statusText: s3_core.ReasonText(status)
@@ -329,8 +329,20 @@ fun ParsePutOptionsFromHeaders(headers: Map[String, String]) -> storage.PutObjec
 }
 
 fun SplitBucketAndKey(rawPath: String) -> struct(String, String) ! s3_core.S3Error {
-	// Reject raw path containing backslashes or encoded traversal segments before decoding.
+	// Reject raw NUL, backslash, or encoded NUL/backslash before percent-decoding.
+	let lowerRaw = rawPath.ToAsciiLower()
+	if lowerRaw.Contains("%00") || lowerRaw.Contains("%5c") {
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "path contains forbidden encoded NUL or backslash"))
+	}
 	let decoded = auth.PercentDecode(rawPath, false)
+	var di: I64 = 0
+	for di < decoded.Len() {
+		let b = decoded.ByteAt(di)
+		if b == 0u8 || b < 32u8 || b == 127u8 || b == b'\\' {
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "path contains forbidden control, NUL, or backslash byte"))
+		}
+		di += 1
+	}
 	if decoded.Len() == 0 || decoded == "/" {
 		return .Ok(.("", ""))
 	}
@@ -341,6 +353,13 @@ fun SplitBucketAndKey(rawPath: String) -> struct(String, String) ! s3_core.S3Err
 	}
 	if trimmed.Len() == 0 {
 		return .Ok(.("", ""))
+	}
+	// Fail closed on any "." or ".." path traversal segment across both bucket and key.
+	let segs = auth.SplitByChar(trimmed, b'/')
+	for seg in segs {
+		if seg == "." || seg == ".." {
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "path traversal segment rejected"))
+		}
 	}
 	var slashIdx: I64 = -1
 	var i: I64 = 0
@@ -377,6 +396,9 @@ fun IfNoneMatchMatches(headerVal: String, etag: String) -> Bool {
 def S3Server {
 	/// Opens an `S3Server` backed by `ErasureStore`, `IamManager`, `MultipartManager`, and `S3Metrics`.
 	pub fun New(cfg: S3ServerConfig) -> S3Server ! s3_core.S3Error {
+		if cfg.memoryLimit.Trim().Len() > 0 {
+			_ = try s3_core.ApplyMemoryLimit(cfg.memoryLimit)
+		}
 		let maxBytes = if cfg.maxObjectBytes > 0 {
 			cfg.maxObjectBytes
 		} else {
@@ -796,7 +818,7 @@ def S3Server {
 			hdrs.Set("Accept-Ranges", "bytes")
 			hdrs.Set("Last-Modified", meta.lastModifiedIso)
 			hdrs.Set("x-amz-request-id", reqId)
-			hdrs.Set("Server", "lin-s3/0.3.0")
+			hdrs.Set("Server", "lin-s3/0.3.2")
 			if contentRange.Len() > 0 {
 				hdrs.Set("Content-Range", contentRange)
 			}

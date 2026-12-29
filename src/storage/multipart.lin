@@ -14,6 +14,9 @@ import xml
 
 const MAX_MULTIPART_PARTS: I64 = 10000
 
+/// Maximum allowed `<CompleteMultipartUpload>` XML body size (4 MiB; prevents XML size bombs).
+pub const MAX_COMPLETE_MULTIPART_XML_BYTES: I64 = 4_194_304
+
 /// Part metadata recorded on `UploadPart`.
 pub struct UploadedPart {
 	pub partNumber: I64
@@ -72,7 +75,33 @@ pub fun NormalizeEtagToken(raw: String) -> String {
 }
 
 /// Parses an S3 `<CompleteMultipartUpload>` XML request body strictly via `xml.XmlDoc.Parse`.
+///
+/// Fails closed before DOM construction on oversized payloads (`> 4 MiB`), NUL bytes,
+/// `<!DOCTYPE` / `<!ENTITY` / DTD declarations (XXE & Billion Laughs entity-bomb defense),
+/// or unexpected root elements.
 pub fun ParseCompleteMultipartXml(body: String) -> List[CompletedPartSpec] ! s3_core.S3Error {
+	if body.Len() == 0 {
+		return .Err(s3_core.S3Error.BadRequest("MalformedXML", "empty CompleteMultipartUpload XML body"))
+	}
+	if body.Len() > MAX_COMPLETE_MULTIPART_XML_BYTES {
+		return .Err(s3_core.S3Error.BadRequest("MalformedXML", "CompleteMultipartUpload XML exceeds maximum allowed size"))
+	}
+	let rawBytes = body.Bytes()
+	var bi: I64 = 0
+	for bi < rawBytes.Len() {
+		if rawBytes[bi] == 0u8 {
+			return .Err(s3_core.S3Error.BadRequest("MalformedXML", "NUL byte forbidden in CompleteMultipartUpload XML"))
+		}
+		bi += 1
+	}
+	let lowerBody = body.ToAsciiLower()
+	if lowerBody.Contains("<!doctype") || lowerBody.Contains("<!entity") ||
+			lowerBody.Contains("<!element") || lowerBody.Contains("<!attlist") {
+		return .Err(s3_core.S3Error.BadRequest(
+			"MalformedXML",
+			"DOCTYPE/ENTITY DTD declarations are forbidden (XXE/entity-bomb defense)",
+		))
+	}
 	let doc = match xml.XmlDoc.Parse(body) {
 		.Ok(d) => d
 		.Err(e) => return .Err(s3_core.S3Error.BadRequest("MalformedXML", "invalid CompleteMultipartUpload XML: " + e.ToString()))
@@ -80,6 +109,14 @@ pub fun ParseCompleteMultipartXml(body: String) -> List[CompletedPartSpec] ! s3_
 	let rootIdx = doc.RootIndex()
 	if rootIdx < 0 as I32 {
 		return .Err(s3_core.S3Error.BadRequest("MalformedXML", "missing CompleteMultipartUpload root element"))
+	}
+	match doc.NodeAt(rootIdx) {
+		.Some(rn) => {
+			if rn.name != "CompleteMultipartUpload" {
+				return .Err(s3_core.S3Error.BadRequest("MalformedXML", "unexpected XML root element: " + rn.name))
+			}
+		}
+		.None => return .Err(s3_core.S3Error.BadRequest("MalformedXML", "missing CompleteMultipartUpload root node"))
 	}
 	let partNodes = doc.FindChildren(rootIdx, "Part")
 	if partNodes.Len() == 0 {

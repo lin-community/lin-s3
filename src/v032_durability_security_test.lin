@@ -1,0 +1,381 @@
+//! Deep craftsmanship durability & security torture suite (`v0.3.2`) for `lin-s3`:
+//! - Exhaustive Reed-Solomon (4+2) 2-disk loss + 1-byte bit-rot detection & auto-heal
+//!   across odd, prime, and large (>64 KiB `SendFile` threshold) payload sizes
+//! - Staged `SendFile` cache integrity verification & fail-closed behavior under shard loss
+//! - SigV4 replay / past+future skew / wrong-signature / missing-signed-host / canonical query guards
+//! - Router-level path traversal (`..`, `%2e%2e`, NUL, `%00`, backslash, `%5c`) rejection
+//! - XXE / Billion Laughs entity-bomb / DTD / wrong-root XML rejection on `CompleteMultipartUpload`
+
+@file:When(BuildTarget.IS_TEST)
+
+import lin_s3.auth
+import lin_s3.storage
+import std.fs
+import std.hash
+import std.http
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+fun MakePrimePattern(size: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push((i * 73 + seed * 31 + (i >> 5) * 17 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestExhaustiveRs4Plus2DiskLossAndSingleByteBitRotAcrossOddPrimeLargeSizes(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let store = t.AssertOk(ErasureStore.Open(dir))
+	t.AssertOk(store.CreateBucket("torture-rs"))
+
+	// Odd, prime, edge, and large (>64 KiB SendFile threshold) sizes to exercise every padding remainder.
+	let sizes: List[I64] = [0, 1, 2, 3, 5, 7, 13, 257, 4099, 65537, 262147]
+	let lossPairs: List[struct(I64, I64)] = [
+		.(0, 1), .(2, 3), .(4, 5), .(0, 4), .(1, 5), .(3, 4), .(0, 5), .(1, 2), .(2, 5), .(0, 3),
+		.(1, 4),
+	]
+
+	var idx: I64 = 0
+	for idx < sizes.Len() {
+		let sz = sizes[idx]
+		let key = "sizes/obj-" + sz.ToString() + ".bin"
+		let data = MakePrimePattern(sz, idx + 1)
+		let origSha = hash.Sha256Hex(data.AsSlice())
+
+		let meta = t.AssertOk(store.PutObject("torture-rs", key, data, PutObjectOptions{}))
+		t.Equal(meta.size, sz)
+
+		// 1. Delete 2 shards (rotating across data+data, data+parity, parity+parity pairs) -> auto-heal!
+		let pair = lossPairs[idx % lossPairs.Len()]
+		let dA = pair.0
+		let dB = pair.1
+		t.AssertOk(fs.Remove(store.ShardPath(dA, "torture-rs", key)))
+		t.AssertOk(fs.Remove(store.ShardPath(dB, "torture-rs", key)))
+		t.AssertOk(fs.Remove(store.MetaPath(dA, "torture-rs", key)))
+
+		let rec2 = t.AssertOk(store.GetObject("torture-rs", key, true))
+		t.Assert(rec2.reconstructed)
+		t.Equal(rec2.healedShards, 2)
+		t.Equal(rec2.data.Len(), sz)
+		t.Equal(hash.Sha256Hex(rec2.data.AsSlice()), origSha)
+
+		// Verify both deleted shards and missing metadata were atomically healed back on disk!
+		let healedA = t.AssertOk(fs.ReadBytes(store.ShardPath(dA, "torture-rs", key)))
+		let healedB = t.AssertOk(fs.ReadBytes(store.ShardPath(dB, "torture-rs", key)))
+		t.Equal(hash.Sha256Hex(healedA.AsSlice()), meta.shardSha256[dA])
+		t.Equal(hash.Sha256Hex(healedB.AsSlice()), meta.shardSha256[dB])
+		t.Assert(fs.Exists(store.MetaPath(dA, "torture-rs", key)))
+
+		// 2. Corrupt exactly 1 bit on a 3rd shard -> silent bit-rot detection & auto-heal!
+		let dC = (dB + 1) % RS_TOTAL_SHARDS
+		let cPath = store.ShardPath(dC, "torture-rs", key)
+		let cRaw = t.AssertOk(fs.ReadBytes(cPath))
+		let flipPos = cRaw.Len() / 2
+		cRaw[flipPos] = cRaw[flipPos] ^ 0x01u8
+		t.AssertOk(fs.WriteBytes(cPath, cRaw.AsSlice()))
+
+		let recBit = t.AssertOk(store.GetObject("torture-rs", key, true))
+		t.Assert(recBit.reconstructed)
+		t.Equal(recBit.healedShards, 1)
+		t.Equal(hash.Sha256Hex(recBit.data.AsSlice()), origSha)
+		let healedC = t.AssertOk(fs.ReadBytes(cPath))
+		t.Equal(hash.Sha256Hex(healedC.AsSlice()), meta.shardSha256[dC])
+
+		// 3. Simultaneous 1-disk loss + 1-byte bit-rot on another disk -> both healed in one read!
+		let dD = (dC + 1) % RS_TOTAL_SHARDS
+		let dE = (dC + 2) % RS_TOTAL_SHARDS
+		t.AssertOk(fs.Remove(store.ShardPath(dD, "torture-rs", key)))
+		let ePath = store.ShardPath(dE, "torture-rs", key)
+		let eRaw = t.AssertOk(fs.ReadBytes(ePath))
+		eRaw[eRaw.Len() - 1] = eRaw[eRaw.Len() - 1] ^ 0x80u8
+		t.AssertOk(fs.WriteBytes(ePath, eRaw.AsSlice()))
+
+		let recBoth = t.AssertOk(store.GetObject("torture-rs", key, true))
+		t.Assert(recBoth.reconstructed)
+		t.Equal(recBoth.healedShards, 2)
+		t.Equal(hash.Sha256Hex(recBoth.data.AsSlice()), origSha)
+
+		// 4. Exceeding m=2 tolerance (2 deleted + 1 bit-rotted simultaneously = 3 damaged) MUST fail closed!
+		t.AssertOk(fs.Remove(store.ShardPath(0, "torture-rs", key)))
+		t.AssertOk(fs.Remove(store.ShardPath(2, "torture-rs", key)))
+		let p4 = store.ShardPath(4, "torture-rs", key)
+		let raw4 = t.AssertOk(fs.ReadBytes(p4))
+		raw4[0] = raw4[0] ^ 0xFFu8
+		t.AssertOk(fs.WriteBytes(p4, raw4.AsSlice()))
+		let failErr = t.AssertErr(store.GetObject("torture-rs", key, true))
+		t.Equal(failErr.status, 500)
+
+		idx += 1
+	}
+}
+
+@Test
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun TestSendFileStagedCacheDetectsShardLossBitRotAndFailsClosed(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let s3 = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer s3.Close()
+	t.AssertOk(s3.store.CreateBucket("heal-sf"))
+	t.AssertOk(s3.iam.SetBucketVisibility("heal-sf", .PublicRead))
+
+	// Prime size > 64 KiB so SmartS3Server uses StageObjectFile / SendFile path.
+	let payload = MakePrimePattern(65537, 99)
+	let origSha = hash.Sha256Hex(payload.AsSlice())
+	let meta = t.AssertOk(s3.store.PutObject("heal-sf", "prime64k.bin", payload, PutObjectOptions{ contentType: "application/octet-stream" }))
+
+	var ingressCfg = S3IngressConfig.Default()
+	ingressCfg.sendFileThresholdBytes = 65_536
+	let srv = t.AssertOk(SmartS3Server.BindHttp(s3, "127.0.0.1:0", ingressCfg))
+	t.AssertOk(srv.Start())
+	defer srv.Shutdown()
+
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.Port())
+	let getReq = "GET /heal-sf/prime64k.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+
+	// 1. First GET populates .staged/ cache.
+	var c1 = t.AssertOk(net.TcpStream.Connect(addr))
+	t.Assert(S3TestWriteAllTcp(var c1, getReq.Bytes()))
+	let .(h1, b1) = S3TestReadHttpResponse(var c1)
+	c1.Close()
+	t.Assert(h1.Contains("HTTP/1.1 200 OK"))
+	t.Assert(h1.Contains("X-Lin-S3-ZeroCopy: sendfile"))
+	t.Equal(hash.Sha256Hex(b1.AsSlice()), origSha)
+
+	// 2. Delete 2 shards AFTER .staged/ exists -> next GET MUST detect & auto-heal both shards!
+	t.AssertOk(fs.Remove(s3.store.ShardPath(0, "heal-sf", "prime64k.bin")))
+	t.AssertOk(fs.Remove(s3.store.ShardPath(5, "heal-sf", "prime64k.bin")))
+	var c2 = t.AssertOk(net.TcpStream.Connect(addr))
+	t.Assert(S3TestWriteAllTcp(var c2, getReq.Bytes()))
+	let .(h2, b2) = S3TestReadHttpResponse(var c2)
+	c2.Close()
+	t.Assert(h2.Contains("HTTP/1.1 200 OK"))
+	t.Equal(hash.Sha256Hex(b2.AsSlice()), origSha)
+	t.Assert(
+		fs.Exists(s3.store.ShardPath(0, "heal-sf", "prime64k.bin")),
+		"shard d0 must be healed even when .staged existed",
+	)
+	t.Assert(
+		fs.Exists(s3.store.ShardPath(5, "heal-sf", "prime64k.bin")),
+		"shard d5 must be healed even when .staged existed",
+	)
+
+	// 3. Corrupt 1 byte in shard d2 AND 1 byte in the .staged file itself -> GET must heal both!
+	let d2Path = s3.store.ShardPath(2, "heal-sf", "prime64k.bin")
+	let d2Raw = t.AssertOk(fs.ReadBytes(d2Path))
+	d2Raw[123] = d2Raw[123] ^ 0x40u8
+	t.AssertOk(fs.WriteBytes(d2Path, d2Raw.AsSlice()))
+
+	let stagedPath = s3.store.StagedObjectPath("heal-sf", "prime64k.bin", meta.etag)
+	let stRaw = t.AssertOk(fs.ReadBytes(stagedPath))
+	stRaw[777] = stRaw[777] ^ 0x20u8
+	t.AssertOk(fs.WriteBytes(stagedPath, stRaw.AsSlice()))
+
+	var c3 = t.AssertOk(net.TcpStream.Connect(addr))
+	t.Assert(S3TestWriteAllTcp(var c3, getReq.Bytes()))
+	let .(h3, b3) = S3TestReadHttpResponse(var c3)
+	c3.Close()
+	t.Assert(h3.Contains("HTTP/1.1 200 OK"))
+	t.Equal(hash.Sha256Hex(b3.AsSlice()), origSha)
+	let d2Healed = t.AssertOk(fs.ReadBytes(d2Path))
+	t.Equal(hash.Sha256Hex(d2Healed.AsSlice()), meta.shardSha256[2])
+
+	// 4. Destroy 3 shards (> m=2) while .staged exists -> MUST fail closed with 500 and evict .staged!
+	t.AssertOk(fs.Remove(s3.store.ShardPath(0, "heal-sf", "prime64k.bin")))
+	t.AssertOk(fs.Remove(s3.store.ShardPath(1, "heal-sf", "prime64k.bin")))
+	t.AssertOk(fs.Remove(s3.store.ShardPath(2, "heal-sf", "prime64k.bin")))
+	var c4 = t.AssertOk(net.TcpStream.Connect(addr))
+	t.Assert(S3TestWriteAllTcp(var c4, getReq.Bytes()))
+	let .(h4, _b4) = S3TestReadHttpResponse(var c4)
+	c4.Close()
+	t.Assert(h4.Contains("HTTP/1.1 500"), "expected 500 fail-closed when 3 shards lost, got: " + h4)
+	t.Assert(!fs.Exists(stagedPath), "stale staged file must be evicted when erasure quorum is lost")
+}
+
+@Test
+fun TestSigV4ReplaySkewSignatureCanonicalizationAndPathTraversalGuards(t: ^testing.Test) {
+	let now: I64 = 1760000000
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let lookup: (String) -> ?String = (k) => if k == ak { .Some(sk) } else { .None }
+
+	// 1. Future clock skew (-901s: client timestamp 901s in the future) AND past skew (+901s) rejected!
+	let body = "sigv4-guard-payload"
+	let hdrs = SignRequestV4(
+		"PUT",
+		"/sec-bkt/obj.bin",
+		"a=2&a-b=1",
+		"127.0.0.1:9000",
+		body.Bytes(),
+		ak,
+		sk,
+		"us-east-1",
+		now,
+	)
+	let qPairs = ParseQueryPairs("a=2&a-b=1")
+	t.Assert(VerifySigV4Header("PUT", "/sec-bkt/obj.bin", qPairs, hdrs, body.Bytes(), "us-east-1", now, lookup).IsOk())
+
+	let futureErr = t.AssertErr(VerifySigV4Header("PUT", "/sec-bkt/obj.bin", qPairs, hdrs, body.Bytes(), "us-east-1", now - 901, lookup))
+	t.Equal(futureErr.code, "RequestTimeTooSkewed")
+	let pastErr = t.AssertErr(VerifySigV4Header("PUT", "/sec-bkt/obj.bin", qPairs, hdrs, body.Bytes(), "us-east-1", now + 901, lookup))
+	t.Equal(pastErr.code, "RequestTimeTooSkewed")
+
+	// 2. Signature replay across different method, path, query, or host MUST fail!
+	t.Equal(
+		t.AssertErr(VerifySigV4Header("DELETE", "/sec-bkt/obj.bin", qPairs, hdrs, body.Bytes(), "us-east-1", now, lookup)).code,
+		"SignatureDoesNotMatch",
+	)
+	t.Equal(
+		t.AssertErr(VerifySigV4Header("PUT", "/sec-bkt/other.bin", qPairs, hdrs, body.Bytes(), "us-east-1", now, lookup)).code,
+		"SignatureDoesNotMatch",
+	)
+	t.Equal(
+		t.AssertErr(VerifySigV4Header(
+			"PUT",
+			"/sec-bkt/obj.bin",
+			ParseQueryPairs("a=2"),
+			hdrs,
+			body.Bytes(),
+			"us-east-1",
+			now,
+			lookup,
+		)).code,
+		"SignatureDoesNotMatch",
+	)
+	let wrongHostHdrs: Map[String, String] = [:]
+	for k, v in hdrs {
+		wrongHostHdrs.Set(k, v)
+	}
+	wrongHostHdrs.Set("host", "evil.example:9000")
+	t.Equal(
+		t.AssertErr(VerifySigV4Header("PUT", "/sec-bkt/obj.bin", qPairs, wrongHostHdrs, body.Bytes(), "us-east-1", now, lookup)).code,
+		"SignatureDoesNotMatch",
+	)
+
+	// 3. Single-character tampered signature rejected (constant-time comparison).
+	let origAuth = hdrs.Get("Authorization") ?? ""
+	let lastCh = origAuth.ByteAt(origAuth.Len() - 1)
+	let flippedCh: U8 = if lastCh == b'a' { b'b' } else { b'a' }
+	let badAuth = origAuth.Slice(0, origAuth.Len() - 1) + String.FromBytes([flippedCh].AsSlice())
+	let badSigHdrs: Map[String, String] = [:]
+	for k, v in hdrs {
+		badSigHdrs.Set(k, v)
+	}
+	badSigHdrs.Set("Authorization", badAuth)
+	t.Equal(
+		t.AssertErr(VerifySigV4Header("PUT", "/sec-bkt/obj.bin", qPairs, badSigHdrs, body.Bytes(), "us-east-1", now, lookup)).code,
+		"SignatureDoesNotMatch",
+	)
+
+	// 4. Missing required SignedHeaders (`host` or `x-amz-date`) or duplicate SignedHeaders MUST fail closed!
+	let amzDate = FormatAmzDate(now)
+	let dateStamp = amzDate.Slice(0, 8)
+	let noHostHdrs: Map[String, String] = [:]
+	noHostHdrs.Set("host", "127.0.0.1:9000")
+	noHostHdrs.Set("x-amz-date", amzDate)
+	noHostHdrs.Set("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+	noHostHdrs.Set("Authorization", "AWS4-HMAC-SHA256 Credential=" + ak + "/" + dateStamp +
+		"/us-east-1/s3/aws4_request, SignedHeaders=x-amz-date, Signature=" +
+		"0000000000000000000000000000000000000000000000000000000000000000")
+	t.Equal(
+		t.AssertErr(VerifySigV4Header("GET", "/sec-bkt/obj.bin", [], noHostHdrs, "".Bytes(), "us-east-1", now, lookup)).code,
+		"SignatureDoesNotMatch",
+	)
+
+	let dupHdrs: Map[String, String] = [:]
+	dupHdrs.Set("host", "127.0.0.1:9000")
+	dupHdrs.Set("x-amz-date", amzDate)
+	dupHdrs.Set("x-amz-content-sha256", "UNSIGNED-PAYLOAD")
+	dupHdrs.Set("Authorization", "AWS4-HMAC-SHA256 Credential=" + ak + "/" + dateStamp +
+		"/us-east-1/s3/aws4_request, SignedHeaders=host;host;x-amz-date, Signature=" +
+		"0000000000000000000000000000000000000000000000000000000000000000")
+	t.Equal(
+		t.AssertErr(VerifySigV4Header("GET", "/sec-bkt/obj.bin", [], dupHdrs, "".Bytes(), "us-east-1", now, lookup)).code,
+		"SignatureDoesNotMatch",
+	)
+
+	// 5. Router-level path traversal (`..`, `%2e%2e`, NUL, `%00`, `%5c`) fails closed with 400!
+	let dir = t.TempDir()
+	let srv = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer srv.Close()
+	t.AssertOk(srv.store.CreateBucket("pub-bkt"))
+	t.AssertOk(srv.iam.SetBucketVisibility("pub-bkt", .PublicRead))
+
+	let evilPaths: List[String] = [
+		"/../etc/passwd",
+		"/pub-bkt/../secret.txt",
+		"/pub-bkt/%2e%2e/secret.txt",
+		"/pub-bkt/%2E%2E/%2e%2e/etc/passwd",
+		"/pub-bkt/a%00b.txt",
+		"/pub-bkt/a%5cb.txt",
+		"/pub-bkt/./hidden.txt",
+		"/pub-bkt/a/..\\b",
+	]
+	for ep in evilPaths {
+		let resp = srv.HandleRequest(http.Request.New("GET", ep))
+		t.Equal(resp.status, 400, "path traversal must return 400 for " + ep)
+		let zcErr = t.AssertErr(srv.HandleGetObjectZeroCopy(http.Request.New("GET", ep), 0, "req-trav"))
+		t.Equal(zcErr.status, 400, "zero-copy GET path traversal must fail closed for " + ep)
+	}
+}
+
+@Test
+fun TestCompleteMultipartXmlXxeAndEntityBombRejection(t: ^testing.Test) {
+	// 1. Direct ParseCompleteMultipartXml XXE / Billion Laughs / DTD / NUL / wrong-root rejection.
+	let xxeExternal = #"<?xml version="1.0" encoding="UTF-8"?>"# +
+		#"<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>"# +
+		"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&xxe;</ETag></Part></CompleteMultipartUpload>"
+	t.Equal(t.AssertErr(ParseCompleteMultipartXml(xxeExternal)).code, "MalformedXML")
+
+	let billionLaughs = #"<?xml version="1.0"?>"# + "<!DOCTYPE lolz [" + #"<!ENTITY lol "lol">"# +
+		#"<!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">"# +
+		#"<!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">"# + "]>" +
+		"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&lol3;</ETag></Part></CompleteMultipartUpload>"
+	t.Equal(t.AssertErr(ParseCompleteMultipartXml(billionLaughs)).code, "MalformedXML")
+
+	let mixedCaseDtd = #"<!DoCtYpE x [<!EnTiTy e "boom">]><CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&e;</ETag></Part></CompleteMultipartUpload>"#
+	t.Equal(t.AssertErr(ParseCompleteMultipartXml(mixedCaseDtd)).code, "MalformedXML")
+
+	let wrongRoot = "<EvilRoot><Part><PartNumber>1</PartNumber><ETag>abc</ETag></Part></EvilRoot>"
+	t.Equal(t.AssertErr(ParseCompleteMultipartXml(wrongRoot)).code, "MalformedXML")
+
+	let nulXml = "<CompleteMultipartUpload>\0<Part><PartNumber>1</PartNumber><ETag>abc</ETag></Part></CompleteMultipartUpload>"
+	t.Equal(t.AssertErr(ParseCompleteMultipartXml(nulXml)).code, "MalformedXML")
+
+	// 2. End-to-end HTTP POST CompleteMultipartUpload with XXE payload returns 400 MalformedXML!
+	let dir = t.TempDir()
+	let srv = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer srv.Close()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	t.Equal(srv.HandleRequest(SignedReq("PUT", "/xml-sec", "", "", ak, sk, now)).status, 200)
+	let initResp = srv.HandleRequest(SignedReq("POST", "/xml-sec/target.bin", "uploads=", "", ak, sk, now))
+	t.Equal(initResp.status, 200)
+	let uStart = storage.FindSubstringIndex(initResp.body, "<UploadId>") + 10
+	let uEnd = storage.FindSubstringIndex(initResp.body, "</UploadId>")
+	let uploadId = initResp.body.Slice(uStart, uEnd)
+
+	let p1 = srv.HandleRequest(SignedReq("PUT", "/xml-sec/target.bin", "partNumber=1&uploadId=" + uploadId, "hello", ak, sk, now))
+	t.Equal(p1.status, 200)
+
+	let xxeHttpResp = srv.HandleRequest(SignedReq("POST", "/xml-sec/target.bin", "uploadId=" + uploadId, xxeExternal, ak, sk, now))
+	t.Equal(xxeHttpResp.status, 400)
+	t.Assert(xxeHttpResp.body.Contains("MalformedXML"))
+
+	let bombHttpResp = srv.HandleRequest(SignedReq("POST", "/xml-sec/target.bin", "uploadId=" + uploadId, billionLaughs, ak, sk, now))
+	t.Equal(bombHttpResp.status, 400)
+	t.Assert(bombHttpResp.body.Contains("MalformedXML"))
+
+	// Clean up upload via Abort.
+	t.Equal(
+		srv.HandleRequest(SignedReq("DELETE", "/xml-sec/target.bin", "uploadId=" + uploadId, "", ak, sk, now)).status,
+		204,
+	)
+}

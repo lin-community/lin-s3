@@ -1,0 +1,8 @@
+//! Non-signal target facade re-export for `lin-s3` (`SignalShutdownGuard` / `InstallSignalShutdown`).
+
+@file:When(!BuildTarget.HAS_PROCESS || !BuildTarget.HAS_THREADS || (BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX))
+
+import lin_s3.ingress
+
+pub alias SignalShutdownGuard = ingress.SignalShutdownGuard
+pub alias InstallSignalShutdown = ingress.InstallSignalShutdown

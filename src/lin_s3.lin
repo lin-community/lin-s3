@@ -1,4 +1,10 @@
-//! `lin-s3` root facade re-exporting public core, storage, auth, console, api, tls, and ingress APIs.
+//! `lin-s3` root facade re-exporting public core, storage, auth, console, api, tls, and ingress APIs
+//! via Lin 0.22.0-rc.1 unified zero-wrapper `pub alias` canonical re-exports.
+//!
+//! WORKAROUND(lin 0.22.0-rc.1): `pub import lin_s3.<submod> { ... }` currently raises false
+//! `SEM031` when compiling a root package whose `lin.toml` `[package].name` contains a hyphen
+//! (`"lin-s3"` vs import prefix `"lin_s3"`). Using `pub alias` shares the exact same
+//! `0.22.0-rc.1` unified `AliasMeta` canonical identity erasure with zero wrapper codegen.
 
 import lin_s3.api
 import lin_s3.auth
@@ -7,49 +13,18 @@ import lin_s3.core as s3_core
 import lin_s3.ingress
 import lin_s3.storage
 import lin_s3.tls as s3_tls
-import smart_http
-import std.http
-import tlcp
-import tls
 
 // --- core ---
 pub alias S3Error = s3_core.S3Error
-
-pub fun ReasonText(status: I64) -> String {
-	s3_core.ReasonText(status)
-}
-
-pub fun ValidateBucketName(bucket: String) -> Unit ! s3_core.S3Error {
-	s3_core.ValidateBucketName(bucket)
-}
-
-pub fun SortStringList(xs: List[String]) -> List[String] {
-	s3_core.SortStringList(xs)
-}
-
-pub fun PadTwo(v: I64) -> String {
-	s3_core.PadTwo(v)
-}
-
-pub fun PadFour(v: I64) -> String {
-	s3_core.PadFour(v)
-}
-
-pub fun CivilFromUnixDays(z0: I64) -> struct(I64, I64, I64) {
-	s3_core.CivilFromUnixDays(z0)
-}
-
-pub fun UnixDaysFromCivil(y0: I64, m: I64, d: I64) -> I64 {
-	s3_core.UnixDaysFromCivil(y0, m, d)
-}
-
-pub fun FormatIso8601Utc(unixSec: I64) -> String {
-	s3_core.FormatIso8601Utc(unixSec)
-}
-
-pub fun ParseFixedDigits(s: String, start: I64, len: I64) -> ?I64 {
-	s3_core.ParseFixedDigits(s, start, len)
-}
+pub alias ReasonText = s3_core.ReasonText
+pub alias ValidateBucketName = s3_core.ValidateBucketName
+pub alias SortStringList = s3_core.SortStringList
+pub alias PadTwo = s3_core.PadTwo
+pub alias PadFour = s3_core.PadFour
+pub alias CivilFromUnixDays = s3_core.CivilFromUnixDays
+pub alias UnixDaysFromCivil = s3_core.UnixDaysFromCivil
+pub alias FormatIso8601Utc = s3_core.FormatIso8601Utc
+pub alias ParseFixedDigits = s3_core.ParseFixedDigits
 
 // --- storage ---
 pub alias ObjectMeta = storage.ObjectMeta
@@ -60,144 +35,40 @@ pub alias DiskStatus = storage.DiskStatus
 pub alias HealReport = storage.HealReport
 pub alias PutObjectOptions = storage.PutObjectOptions
 pub alias ErasureStore = storage.ErasureStore
-pub const RS_DATA_SHARDS: I64 = storage.RS_DATA_SHARDS
-pub const RS_PARITY_SHARDS: I64 = storage.RS_PARITY_SHARDS
-pub const RS_TOTAL_SHARDS: I64 = storage.RS_TOTAL_SHARDS
-pub const MAX_OBJECT_BYTES: I64 = storage.MAX_OBJECT_BYTES
-pub const MAX_LIST_KEYS: I64 = storage.MAX_LIST_KEYS
-
-pub fun ValidateObjectKey(key: String) -> Unit ! s3_core.S3Error {
-	storage.ValidateObjectKey(key)
-}
-
-pub fun FindSubstringIndex(haystack: String, needle: String) -> I64 {
-	storage.FindSubstringIndex(haystack, needle)
-}
-
+pub alias RS_DATA_SHARDS = storage.RS_DATA_SHARDS
+pub alias RS_PARITY_SHARDS = storage.RS_PARITY_SHARDS
+pub alias RS_TOTAL_SHARDS = storage.RS_TOTAL_SHARDS
+pub alias MAX_OBJECT_BYTES = storage.MAX_OBJECT_BYTES
+pub alias MAX_LIST_KEYS = storage.MAX_LIST_KEYS
+pub alias ValidateObjectKey = storage.ValidateObjectKey
+pub alias FindSubstringIndex = storage.FindSubstringIndex
 pub alias UploadedPart = storage.UploadedPart
 pub alias CompletedPartSpec = storage.CompletedPartSpec
 pub alias MultipartUpload = storage.MultipartUpload
 pub alias MultipartManager = storage.MultipartManager
-
-pub fun NormalizeEtagToken(raw: String) -> String {
-	storage.NormalizeEtagToken(raw)
-}
-
-pub fun ParseCompleteMultipartXml(body: String) -> List[storage.CompletedPartSpec] ! s3_core.S3Error {
-	storage.ParseCompleteMultipartXml(body)
-}
+pub alias NormalizeEtagToken = storage.NormalizeEtagToken
+pub alias ParseCompleteMultipartXml = storage.ParseCompleteMultipartXml
 
 // --- auth ---
 pub alias SigV4AuthResult = auth.SigV4AuthResult
-pub const SIGV4_MAX_SKEW_SEC: I64 = auth.SIGV4_MAX_SKEW_SEC
-pub const SIGV4_MAX_PRESIGN_EXPIRES_SEC: I64 = auth.SIGV4_MAX_PRESIGN_EXPIRES_SEC
-
-pub fun FormatAmzDate(unixSec: I64) -> String {
-	auth.FormatAmzDate(unixSec)
-}
-
-pub fun ParseAmzDate(amzDate: String) -> I64 ! s3_core.S3Error {
-	auth.ParseAmzDate(amzDate)
-}
-
-pub fun ParseIso8601Utc(iso: String) -> I64 ! s3_core.S3Error {
-	auth.ParseIso8601Utc(iso)
-}
-
-pub fun SigV4UriEncode(s: String, encodeSlash: Bool) -> String {
-	auth.SigV4UriEncode(s, encodeSlash)
-}
-
-pub fun PercentDecode(s: String, plusAsSpace: Bool) -> String {
-	auth.PercentDecode(s, plusAsSpace)
-}
-
-pub fun SplitPathAndQuery(target: String) -> struct(String, String) {
-	auth.SplitPathAndQuery(target)
-}
-
-pub fun ParseQueryPairs(rawQuery: String) -> List[struct(String, String)] {
-	auth.ParseQueryPairs(rawQuery)
-}
-
-pub fun GetQueryParam(pairs: List[struct(String, String)], key: String) -> ?String {
-	auth.GetQueryParam(pairs, key)
-}
-
-pub fun HasQueryParam(pairs: List[struct(String, String)], key: String) -> Bool {
-	auth.HasQueryParam(pairs, key)
-}
-
-pub fun LookupHeaderCI(headers: Map[String, String], lowerName: String) -> ?String {
-	auth.LookupHeaderCI(headers, lowerName)
-}
-
-pub fun SplitByChar(s: String, sep: U8) -> List[String] {
-	auth.SplitByChar(s, sep)
-}
-
-pub fun ComputeSigV4Signature(
-	secretKey: String,
-	dateStamp: String,
-	region: String,
-	service: String,
-	stringToSign: String,
-) -> String {
-	auth.ComputeSigV4Signature(secretKey, dateStamp, region, service, stringToSign)
-}
-
-pub fun VerifySigV4Header(
-	method: String,
-	rawPath: String,
-	queryPairs: List[struct(String, String)],
-	headers: Map[String, String],
-	body: Slice[U8],
-	expectedRegion: String,
-	nowUnix: I64,
-	lookupSecret: (String) -> ?String,
-) -> auth.SigV4AuthResult ! s3_core.S3Error {
-	auth.VerifySigV4Header(method, rawPath, queryPairs, headers, body, expectedRegion, nowUnix, lookupSecret)
-}
-
-pub fun VerifyPresignedUrl(
-	method: String,
-	rawPath: String,
-	queryPairs: List[struct(String, String)],
-	headers: Map[String, String],
-	expectedRegion: String,
-	nowUnix: I64,
-	lookupSecret: (String) -> ?String,
-) -> auth.SigV4AuthResult ! s3_core.S3Error {
-	auth.VerifyPresignedUrl(method, rawPath, queryPairs, headers, expectedRegion, nowUnix, lookupSecret)
-}
-
-pub fun SignRequestV4(
-	method: String,
-	rawPath: String,
-	rawQuery: String,
-	host: String,
-	body: Slice[U8],
-	accessKey: String,
-	secretKey: String,
-	region: String,
-	nowUnix: I64,
-) -> Map[String, String] {
-	auth.SignRequestV4(method, rawPath, rawQuery, host, body, accessKey, secretKey, region, nowUnix)
-}
-
-pub fun PresignPathV4(
-	method: String,
-	rawPath: String,
-	host: String,
-	accessKey: String,
-	secretKey: String,
-	region: String,
-	nowUnix: I64,
-	expiresSec: I64,
-) -> String {
-	auth.PresignPathV4(method, rawPath, host, accessKey, secretKey, region, nowUnix, expiresSec)
-}
-
+pub alias SIGV4_MAX_SKEW_SEC = auth.SIGV4_MAX_SKEW_SEC
+pub alias SIGV4_MAX_PRESIGN_EXPIRES_SEC = auth.SIGV4_MAX_PRESIGN_EXPIRES_SEC
+pub alias FormatAmzDate = auth.FormatAmzDate
+pub alias ParseAmzDate = auth.ParseAmzDate
+pub alias ParseIso8601Utc = auth.ParseIso8601Utc
+pub alias SigV4UriEncode = auth.SigV4UriEncode
+pub alias PercentDecode = auth.PercentDecode
+pub alias SplitPathAndQuery = auth.SplitPathAndQuery
+pub alias ParseQueryPairs = auth.ParseQueryPairs
+pub alias GetQueryParam = auth.GetQueryParam
+pub alias HasQueryParam = auth.HasQueryParam
+pub alias LookupHeaderCI = auth.LookupHeaderCI
+pub alias SplitByChar = auth.SplitByChar
+pub alias ComputeSigV4Signature = auth.ComputeSigV4Signature
+pub alias VerifySigV4Header = auth.VerifySigV4Header
+pub alias VerifyPresignedUrl = auth.VerifyPresignedUrl
+pub alias SignRequestV4 = auth.SignRequestV4
+pub alias PresignPathV4 = auth.PresignPathV4
 pub alias IamRole = auth.IamRole
 pub alias BucketVisibility = auth.BucketVisibility
 pub alias AccessKeyRecord = auth.AccessKeyRecord
@@ -205,98 +76,35 @@ pub alias ConsoleSession = auth.ConsoleSession
 pub alias AuditEvent = auth.AuditEvent
 pub alias IamBootstrapConfig = auth.IamBootstrapConfig
 pub alias IamManager = auth.IamManager
-pub const MAX_WAL_RECORD_BYTES: I64 = auth.MAX_WAL_RECORD_BYTES
-pub const MAX_CONSOLE_SESSIONS: I64 = auth.MAX_CONSOLE_SESSIONS
-pub const IAM_WAL_ENC_ROOT: String = auth.IAM_WAL_ENC_ROOT
-
-pub fun DeriveIamWalKey(masterKey: String, isEnvKey: Bool) -> List[U8] {
-	auth.DeriveIamWalKey(masterKey, isEnvKey)
-}
-
-pub fun EncodeIamCreateWalRecord(
-	walKey: Slice[U8],
-	walKeyMode: String,
-	rec: auth.AccessKeyRecord,
-) -> String ! s3_core.S3Error {
-	auth.EncodeIamCreateWalRecord(walKey, walKeyMode, rec)
-}
-
-pub fun RandomHex(byteLen: I64) -> String ! s3_core.S3Error {
-	auth.RandomHex(byteLen)
-}
+pub alias MAX_WAL_RECORD_BYTES = auth.MAX_WAL_RECORD_BYTES
+pub alias MAX_CONSOLE_SESSIONS = auth.MAX_CONSOLE_SESSIONS
+pub alias IAM_WAL_ENC_ROOT = auth.IAM_WAL_ENC_ROOT
+pub alias DeriveIamWalKey = auth.DeriveIamWalKey
+pub alias EncodeIamCreateWalRecord = auth.EncodeIamCreateWalRecord
+pub alias RandomHex = auth.RandomHex
 
 // --- console ---
 pub alias ConsoleTelemetry = console.ConsoleTelemetry
 pub alias ConsoleContext = console.ConsoleContext
-
-pub fun SanitizeConsoleSvg(rawSvg: String) -> String {
-	console.SanitizeConsoleSvg(rawSvg)
-}
-
-pub fun RenderConsoleIconSvg(name: String, size: I64, color: String) -> String {
-	console.RenderConsoleIconSvg(name, size, color)
-}
-
-pub fun RenderDiskHealthChartSvg(disks: List[storage.DiskStatus]) -> String {
-	console.RenderDiskHealthChartSvg(disks)
-}
-
-pub fun RenderErasureResilienceChartSvg(disks: List[storage.DiskStatus], buckets: I64, objects: I64) -> String {
-	console.RenderErasureResilienceChartSvg(disks, buckets, objects)
-}
-
-pub fun RenderThroughputChartSvg(telemetry: console.ConsoleTelemetry, logicalBytes: I64) -> String {
-	console.RenderThroughputChartSvg(telemetry, logicalBytes)
-}
-
-pub fun HandleConsoleRequest(
-	srv: console.ConsoleContext,
-	req: http.Request,
-	rawPath: String,
-	rawQuery: String,
-) -> http.Response {
-	console.HandleConsoleRequest(srv, req, rawPath, rawQuery)
-}
-
-pub fun HandleConsoleRequestSecure(
-	srv: console.ConsoleContext,
-	req: http.Request,
-	rawPath: String,
-	rawQuery: String,
-	isSecure: Bool,
-) -> http.Response {
-	console.HandleConsoleRequestSecure(srv, req, rawPath, rawQuery, isSecure)
-}
+pub alias SanitizeConsoleSvg = console.SanitizeConsoleSvg
+pub alias RenderConsoleIconSvg = console.RenderConsoleIconSvg
+pub alias RenderDiskHealthChartSvg = console.RenderDiskHealthChartSvg
+pub alias RenderErasureResilienceChartSvg = console.RenderErasureResilienceChartSvg
+pub alias RenderThroughputChartSvg = console.RenderThroughputChartSvg
+pub alias HandleConsoleRequest = console.HandleConsoleRequest
+pub alias HandleConsoleRequestSecure = console.HandleConsoleRequestSecure
 
 // --- api ---
 pub alias S3ServerConfig = api.S3ServerConfig
 pub alias S3Metrics = api.S3Metrics
 pub alias S3Server = api.S3Server
 pub alias ByteRange = api.ByteRange
-
-pub fun ParseHttpByteRange(rangeHeader: String, totalSize: I64) -> api.ByteRange ! s3_core.S3Error {
-	api.ParseHttpByteRange(rangeHeader, totalSize)
-}
-
-pub fun RenderListBucketsXml(buckets: List[storage.BucketMeta]) -> String {
-	api.RenderListBucketsXml(buckets)
-}
-
-pub fun RenderListObjectsV2Xml(res: storage.ListObjectsResult) -> String {
-	api.RenderListObjectsV2Xml(res)
-}
-
-pub fun RenderInitiateMultipartXml(bucket: String, key: String, uploadId: String) -> String {
-	api.RenderInitiateMultipartXml(bucket, key, uploadId)
-}
-
-pub fun RenderCompleteMultipartXml(bucket: String, key: String, etag: String) -> String {
-	api.RenderCompleteMultipartXml(bucket, key, etag)
-}
-
-pub fun ErrorXmlResponse(err: s3_core.S3Error, requestId: String) -> http.Response {
-	api.ErrorXmlResponse(err, requestId)
-}
+pub alias ParseHttpByteRange = api.ParseHttpByteRange
+pub alias RenderListBucketsXml = api.RenderListBucketsXml
+pub alias RenderListObjectsV2Xml = api.RenderListObjectsV2Xml
+pub alias RenderInitiateMultipartXml = api.RenderInitiateMultipartXml
+pub alias RenderCompleteMultipartXml = api.RenderCompleteMultipartXml
+pub alias ErrorXmlResponse = api.ErrorXmlResponse
 
 // --- tls ---
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
@@ -307,38 +115,22 @@ pub alias S3TlsManager = s3_tls.S3TlsManager
 pub alias S3TlsServer = s3_tls.S3TlsServer
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub alias S3TlcpServer = s3_tls.S3TlcpServer
-pub const TLS_MAX_REQUEST_LINE_BYTES: I64 = s3_tls.TLS_MAX_REQUEST_LINE_BYTES
-pub const TLS_MAX_HEADERS: I64 = s3_tls.TLS_MAX_HEADERS
-pub const TLS_MAX_HEADER_LINE_BYTES: I64 = s3_tls.TLS_MAX_HEADER_LINE_BYTES
-pub const TLS_MAX_KEEPALIVE_REQUESTS: I64 = s3_tls.TLS_MAX_KEEPALIVE_REQUESTS
-
-pub fun ParseS3Http1Request(raw: Slice[U8], maxBodyBytes: I64) -> ?s3_tls.ParsedTlsHttp1 ! s3_core.S3Error {
-	s3_tls.ParseS3Http1Request(raw, maxBodyBytes)
-}
-
-pub fun SerializeS3Http1ResponseInto(dst: List[U8], resp: http.Response, keepAlive: Bool, headOnly: Bool) {
-	s3_tls.SerializeS3Http1ResponseInto(dst, resp, keepAlive, headOnly)
-}
-
-pub fun LoadTls13ConfigFromFiles(
-	certPath: String,
-	keyPath: String,
-	clientCaPath: String,
-	requireClientAuth: Bool,
-) -> tls.TlsServerConfig ! s3_core.S3Error {
-	s3_tls.LoadTls13ConfigFromFiles(certPath, keyPath, clientCaPath, requireClientAuth)
-}
-
-pub fun LoadTlcpConfigFromFiles(
-	signCertPath: String,
-	signKeyPath: String,
-	encCertPath: String,
-	encKeyPath: String,
-	clientCaPath: String,
-	requireClientAuth: Bool,
-) -> tlcp.TlcpServerConfig ! s3_core.S3Error {
-	s3_tls.LoadTlcpConfigFromFiles(signCertPath, signKeyPath, encCertPath, encKeyPath, clientCaPath, requireClientAuth)
-}
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias TLS_MAX_REQUEST_LINE_BYTES = s3_tls.TLS_MAX_REQUEST_LINE_BYTES
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias TLS_MAX_HEADERS = s3_tls.TLS_MAX_HEADERS
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias TLS_MAX_HEADER_LINE_BYTES = s3_tls.TLS_MAX_HEADER_LINE_BYTES
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias TLS_MAX_KEEPALIVE_REQUESTS = s3_tls.TLS_MAX_KEEPALIVE_REQUESTS
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias ParseS3Http1Request = s3_tls.ParseS3Http1Request
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias SerializeS3Http1ResponseInto = s3_tls.SerializeS3Http1ResponseInto
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias LoadTls13ConfigFromFiles = s3_tls.LoadTls13ConfigFromFiles
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+pub alias LoadTlcpConfigFromFiles = s3_tls.LoadTlcpConfigFromFiles
 
 // --- ingress (smart-http v0.3) ---
 pub alias S3IngressConfig = ingress.S3IngressConfig
@@ -347,19 +139,13 @@ pub alias SmartS3Handler = ingress.SmartS3Handler
 pub alias S3StreamUploadDispatcher = ingress.S3StreamUploadDispatcher
 @When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 pub alias SmartS3Server = ingress.SmartS3Server
-
-pub fun BuildS3HttpLimits(cfg: ingress.S3IngressConfig) -> smart_http.HttpLimits {
-	ingress.BuildS3HttpLimits(cfg)
-}
-
-pub fun BuildS3HttpServerConfig(cfg: ingress.S3IngressConfig) -> smart_http.HttpServerConfig {
-	ingress.BuildS3HttpServerConfig(cfg)
-}
-
-pub fun RequestCtxToS3Request(ctx: smart_http.RequestCtx, bodyBytes: Slice[U8]) -> http.Request {
-	ingress.RequestCtxToS3Request(ctx, bodyBytes)
-}
-
-pub fun WriteS3ResponseToCtx(var ctx: smart_http.RequestCtx, resp: http.Response) {
-	ingress.WriteS3ResponseToCtx(var ctx, resp)
-}
+pub alias BuildS3HttpLimits = ingress.BuildS3HttpLimits
+pub alias BuildS3HttpServerConfig = ingress.BuildS3HttpServerConfig
+pub alias RequestCtxToS3Request = ingress.RequestCtxToS3Request
+pub alias WriteS3ResponseToCtx = ingress.WriteS3ResponseToCtx
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub alias SignalShutdownGuard = ingress.SignalShutdownGuard
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub alias InstallSignalShutdown = ingress.InstallSignalShutdown
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+pub alias StartSignalShutdownLoop = ingress.StartSignalShutdownLoop

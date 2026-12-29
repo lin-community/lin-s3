@@ -19,6 +19,8 @@ pub struct S3ServerConfig {
 	pub iam: auth.IamBootstrapConfig = auth.IamBootstrapConfig{}
 	/// Automatically rewrite repaired RS shards during `GetObject` when 1..2 shards are damaged.
 	pub autoHealOnRead: Bool = true
+	/// Maximum allowed single/multipart object size in bytes (defaults to `storage.MAX_OBJECT_BYTES` = 256 MiB).
+	pub maxObjectBytes: I64 = storage.MAX_OBJECT_BYTES
 }
 
 /// Prometheus metrics bundle exposed at `/metrics`.
@@ -363,9 +365,14 @@ fun IfNoneMatchMatches(headerVal: String, etag: String) -> Bool {
 def S3Server {
 	/// Opens an `S3Server` backed by `ErasureStore`, `IamManager`, `MultipartManager`, and `S3Metrics`.
 	pub fun New(cfg: S3ServerConfig) -> S3Server ! s3_core.S3Error {
-		let store = try storage.ErasureStore.Open(cfg.dataDir)
+		let maxBytes = if cfg.maxObjectBytes > 0 {
+			cfg.maxObjectBytes
+		} else {
+			storage.MAX_OBJECT_BYTES
+		}
+		let store = try storage.ErasureStore.OpenWithMaxObjectBytes(cfg.dataDir, maxBytes)
 		let iam = try auth.IamManager.New(cfg.dataDir, cfg.iam)
-		let mp = try storage.MultipartManager.Open(cfg.dataDir)
+		let mp = try storage.MultipartManager.OpenWithMaxObjectBytes(cfg.dataDir, maxBytes)
 		let metrics = try InitS3Metrics()
 		let srv = S3Server{
 			region: if cfg.region.Len() > 0 {

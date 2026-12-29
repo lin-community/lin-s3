@@ -1,0 +1,183 @@
+//! Focused unit tests for Lin 0.22.0-rc.1 `pub import` root facade, native `SIGINT`/`SIGTERM`
+//! graceful shutdown wiring, and `S3A-P2-BUG-2` (>64 MiB streaming multipart upload & configurable cap).
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.os
+import std.testing
+import std.time
+import storage
+
+@Test
+fun TestRc1PubImportFacadeAndSignalGuardClose(t: ^testing.Test) {
+	// Verify canonical `pub import` root facade constants, types, and functions.
+	t.Equal(MAX_OBJECT_BYTES, 268435456)
+	t.Equal(RS_DATA_SHARDS, 4)
+	t.Equal(RS_PARITY_SHARDS, 2)
+	t.Equal(ReasonText(200), "OK")
+	t.AssertOk(ValidateBucketName("rc1-bucket"))
+
+	// Installing and closing the shutdown guard without a signal must be idempotent and non-blocking.
+	let fired = box atomic.Bool.New(false)
+	let guard = InstallSignalShutdown((_sigName: String) => { (*fired).Store(true) })
+	guard.Close()
+	guard.Close()
+	t.Assert(!(*fired).Load())
+}
+
+@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS &&
+	(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+@Test
+fun TestRc1SignalGracefulShutdownSmartS3Server(t: ^testing.Test) {
+	let dataDir = t.TempDir()
+	let s3 = t.AssertOk(S3Server.New(S3ServerConfig{
+		dataDir: dataDir
+		region: "us-east-1"
+		iam: IamBootstrapConfig{ mode: "dev" }
+	}))
+	defer s3.Close()
+
+	let httpSrv = t.AssertOk(SmartS3Server.BindHttp(s3, "127.0.0.1:0", S3IngressConfig.Default()))
+	t.Assert(httpSrv.Port() > 0u16)
+
+	let sigCh = Channel[os.Signal].New(2)
+	let sigs: Array[os.Signal, 2] = [.Interrupt, .Terminate]
+	let sub = t.AssertOk(os.NotifySignals(sigCh, sigs.AsSlice()))
+
+	let gotSigCh = Channel[String].New(1)
+	let sigGuard = StartSignalShutdownLoop(sub, (sigName: String) => {
+		_ = gotSigCh.TrySend(sigName)
+		httpSrv.Shutdown()
+	})
+	defer sigGuard.Close()
+
+	let servedDone = Channel[Bool].New(1)
+	_ = spawn {
+		_ = httpSrv.Serve()
+		_ = servedDone.TrySend(true)
+	}
+	time.SleepMillis(30)
+
+	// Deliver SIGTERM through the subscribed OS signal channel and verify clean SmartS3Server exit.
+	match sigCh.TrySend(.Terminate) {
+		.Ok => {}
+		_ => t.Fail("failed to send SIGTERM into test signal channel")
+	}
+
+	var exited = false
+	let deadline = time.NowNanos() + 5_000_000_000
+	for time.NowNanos() < deadline {
+		match servedDone.TryRecv() {
+			.Ok(_) => {
+				exited = true
+				break
+			}
+			.Empty => time.SleepMillis(10)
+			.Closed => break
+		}
+	}
+	t.Assert(exited)
+	match gotSigCh.TryRecv() {
+		.Ok(name) => t.Equal(name, "SIGTERM")
+		.Empty => t.Fail("expected SIGTERM callback notification")
+		.Closed => t.Fail("signal callback channel unexpectedly closed")
+	}
+}
+
+fun MakeDeterministicPartBytes(partNum: I64, partBytes: I64) -> List[U8] {
+	let blockSize: I64 = 65536
+	let block = List[U8].WithCapacity(blockSize)
+	let seed = (partNum * 37 & 0xFF) as U8
+	var i: I64 = 0
+	for i < blockSize {
+		block.Push(((i * 13 ^ partNum * 53) & 0xFF) as U8)
+		i += 1
+	}
+	block[0] = seed
+	let out = List[U8].WithCapacity(partBytes)
+	var rem = partBytes
+	let blkSlice = block.AsSlice()
+	for rem >= blockSize {
+		out.AppendSlice(blkSlice)
+		rem -= blockSize
+	}
+	if rem > 0 {
+		out.AppendSlice(blkSlice[0..rem])
+	}
+	// Stamp unique leading/trailing sentinel bytes per part.
+	if partBytes >= 4 {
+		out[0] = (0xA0 + partNum) as U8
+		out[1] = (0x50 + partNum) as U8
+		out[partBytes - 2] = (0x30 + partNum) as U8
+		out[partBytes - 1] = (0xC0 + partNum) as U8
+	}
+	out
+}
+
+@Test
+fun TestMultipartOver64MiBRoundtripAndConfigurableCap(t: ^testing.Test) {
+	// Verify default cap is >= 128 MiB (256 MiB) and > 64 MiB multipart roundtrip succeeds
+	// via zero-duplicate-copy streaming shard assembly (`PutObjectFromFiles`).
+	t.Assert(MAX_OBJECT_BYTES >= 134_217_728)
+
+	let dataDir = t.TempDir()
+	let store = t.AssertOk(ErasureStore.Open(dataDir))
+	let mp = t.AssertOk(MultipartManager.Open(dataDir))
+	t.Equal(store.MaxObjectBytes(), MAX_OBJECT_BYTES)
+	t.Equal(mp.MaxObjectBytes(), MAX_OBJECT_BYTES)
+	t.AssertOk(store.CreateBucket("large-mp"))
+
+	// 10 parts x 10 MiB = 100 MiB (104,857,600 bytes > 64 MiB old hard cap).
+	// Because RS shardSize = 25 MiB and each part is 10 MiB, parts 3 and 8 straddle RS shard boundaries.
+	let numParts: I64 = 10
+	let partSize: I64 = 10 * 1024 * 1024
+	let expectedTotal: I64 = numParts * partSize
+
+	let uploadId = t.AssertOk(mp.Initiate(store, "large-mp", "big/100mib.bin", PutObjectOptions{ contentType: "application/octet-stream" }))
+
+	let completedSpecs = List[CompletedPartSpec].WithCapacity(numParts)
+	var expectedCrc: U32 = 0u32
+	var p: I64 = 1
+	for p <= numParts {
+		let partData = MakeDeterministicPartBytes(p, partSize)
+		expectedCrc = storage.Crc32cUpdate(expectedCrc, partData.AsSlice())
+		let quotedEtag = t.AssertOk(mp.UploadPart("large-mp", "big/100mib.bin", uploadId, p, partData))
+		completedSpecs.Push(CompletedPartSpec{ partNumber: p; etag: NormalizeEtagToken(quotedEtag) })
+		p += 1
+	}
+
+	let meta = t.AssertOk(mp.Complete(store, "large-mp", "big/100mib.bin", uploadId, completedSpecs))
+	t.Equal(meta.size, expectedTotal)
+	t.Equal(meta.shardSize, expectedTotal / RS_DATA_SHARDS)
+	t.Equal(meta.crc32c as I64, expectedCrc as I64)
+
+	// Read back full 100 MiB object via ErasureStore and verify size, CRC32C, and every part sentinel.
+	let readRes = t.AssertOk(store.GetObject("large-mp", "big/100mib.bin", false))
+	t.Equal(readRes.data.Len(), expectedTotal)
+	t.Equal(storage.Crc32c(readRes.data.AsSlice()) as I64, expectedCrc as I64)
+	p = 1
+	for p <= numParts {
+		let base = (p - 1) * partSize
+		t.Equal(readRes.data[base] as I64, 0xA0 + p)
+		t.Equal(readRes.data[base + 1] as I64, 0x50 + p)
+		t.Equal(readRes.data[base + partSize - 2] as I64, 0x30 + p)
+		t.Equal(readRes.data[base + partSize - 1] as I64, 0xC0 + p)
+		p += 1
+	}
+
+	// Verify configurable maxObjectBytes cap rejects oversized direct and multipart commits cleanly.
+	t.AssertOk(store.SetMaxObjectBytes(1024))
+	t.AssertOk(mp.SetMaxObjectBytes(1024))
+	let overUploadId = t.AssertOk(mp.Initiate(store, "large-mp", "big/over-cap.bin", PutObjectOptions{}))
+	let p1 = MakeDeterministicPartBytes(1, 600)
+	let p2 = MakeDeterministicPartBytes(2, 600)
+	let e1 = t.AssertOk(mp.UploadPart("large-mp", "big/over-cap.bin", overUploadId, 1, p1))
+	let e2 = t.AssertOk(mp.UploadPart("large-mp", "big/over-cap.bin", overUploadId, 2, p2))
+	let capErr = t.AssertErr(mp.Complete(store, "large-mp", "big/over-cap.bin", overUploadId, [
+		CompletedPartSpec{ partNumber: 1; etag: NormalizeEtagToken(e1) },
+		CompletedPartSpec{ partNumber: 2; etag: NormalizeEtagToken(e2) },
+	]))
+	t.Equal(capErr.code, "EntityTooLarge")
+	t.AssertOk(mp.Abort("large-mp", "big/over-cap.bin", overUploadId))
+}

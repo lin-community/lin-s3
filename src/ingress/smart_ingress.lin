@@ -40,7 +40,7 @@ pub struct S3IngressConfig {
 }
 
 def S3IngressConfig {
-	/// Returns default production `S3IngressConfig` (`maxKeepAliveRequests = 0`, 64 MiB bounded upload).
+	/// Returns default production `S3IngressConfig` (`maxKeepAliveRequests = 0`, 256 MiB bounded upload).
 	pub fun Default() -> S3IngressConfig {
 		S3IngressConfig{}
 	}

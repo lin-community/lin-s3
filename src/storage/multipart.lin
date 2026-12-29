@@ -1,6 +1,7 @@
 //! S3 Multipart Upload staging manager (`Initiate`, `UploadPart`, `Complete`, `Abort`)
 //! using UUIDv7 upload IDs, atomic part staging, strict XML validation, and bounded RS commit.
 
+import core.atomic
 import lin_s3.core as s3_core
 import std.fs
 import std.hash
@@ -43,6 +44,7 @@ pub struct MultipartUpload {
 pub struct MultipartManager {
 	internal stagingDir: String
 	internal uploads: sync.RwLock[Map[String, MultipartUpload]]
+	internal maxObjectBytes: ^atomic.I64
 }
 
 fun ValidateUploadId(uploadId: String) -> Unit ! s3_core.S3Error {
@@ -116,8 +118,17 @@ pub fun ParseCompleteMultipartXml(body: String) -> List[CompletedPartSpec] ! s3_
 }
 
 def MultipartManager {
-	/// Initializes the multipart upload staging directory under `<dataDir>/.multipart`.
+	/// Initializes the multipart upload staging directory under `<dataDir>/.multipart`
+	/// with the default `MAX_OBJECT_BYTES` (256 MiB) object size limit.
 	pub fun Open(dataDir: String) -> MultipartManager ! s3_core.S3Error {
+		MultipartManager.OpenWithMaxObjectBytes(dataDir, MAX_OBJECT_BYTES)
+	}
+
+	/// Initializes the multipart upload staging directory with a custom maximum assembled object size.
+	pub fun OpenWithMaxObjectBytes(dataDir: String, maxObjectBytes: I64) -> MultipartManager ! s3_core.S3Error {
+		if maxObjectBytes <= 0 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "maxObjectBytes must be positive"))
+		}
 		let dir = path.Path.New(dataDir).Join(".multipart").AsString()
 		match fs.EnsureDir(dir) {
 			.Ok(_) => {}
@@ -127,7 +138,22 @@ def MultipartManager {
 		.Ok(MultipartManager{
 			stagingDir: dir
 			uploads: sync.RwLock[Map[String, MultipartUpload]].New(empty)
+			maxObjectBytes: box atomic.I64.New(maxObjectBytes)
 		})
+	}
+
+	/// Returns the active maximum part/object size limit in bytes.
+	pub fun MaxObjectBytes(self) -> I64 {
+		(*self.maxObjectBytes).Load()
+	}
+
+	/// Updates the maximum part/object size limit in bytes (`> 0`).
+	pub fun SetMaxObjectBytes(self, limit: I64) -> Unit ! s3_core.S3Error {
+		if limit <= 0 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "maxObjectBytes must be positive"))
+		}
+		(*self.maxObjectBytes).Store(limit)
+		.Ok(.())
 	}
 
 	internal fun UploadDir(self, uploadId: String) -> String {
@@ -188,7 +214,7 @@ def MultipartManager {
 		if partNumber < 1 || partNumber > MAX_MULTIPART_PARTS {
 			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "partNumber must be 1..10000"))
 		}
-		if data.Len() > MAX_OBJECT_BYTES {
+		if data.Len() > self.MaxObjectBytes() {
 			return .Err(s3_core.S3Error.BadRequest("EntityTooLarge", "part exceeds max size"))
 		}
 
@@ -244,9 +270,17 @@ def MultipartManager {
 			return .Err(s3_core.S3Error.NoSuchUpload(uploadId))
 		}
 
-		// Verify all requested parts exist, ETags match, and total size fits within MAX_OBJECT_BYTES.
+		// Verify all requested parts exist, ETags match, and total size fits within the active object limit.
+		let storeLimit = store.MaxObjectBytes()
+		let mpLimit = self.MaxObjectBytes()
+		let maxBytes = if storeLimit < mpLimit {
+			storeLimit
+		} else {
+			mpLimit
+		}
 		var totalSize: I64 = 0
 		let hashConcat = StringBuilder.New()
+		let partPaths = List[String].WithCapacity(requestedParts.Len())
 		for spec in requestedParts {
 			let staged = match up.parts.Get(spec.partNumber) {
 				.Some(p) => p
@@ -255,25 +289,18 @@ def MultipartManager {
 			if staged.etag != spec.etag {
 				return .Err(s3_core.S3Error.BadRequest("InvalidPart", "ETag mismatch for part " + spec.partNumber.ToString()))
 			}
-			if MAX_OBJECT_BYTES - totalSize < staged.size {
+			if maxBytes - totalSize < staged.size {
 				return .Err(s3_core.S3Error.BadRequest("EntityTooLarge", "assembled multipart object exceeds max size"))
 			}
 			totalSize += staged.size
 			hashConcat.Append(staged.etag)
-		}
-
-		let combined = List[U8].WithCapacity(totalSize)
-		for spec in requestedParts {
-			let partBytes = match fs.ReadBytes(self.PartPath(uploadId, spec.partNumber)) {
-				.Ok(bs) => bs
-				.Err(e) => return .Err(s3_core.S3Error.Internal("failed to read staged part: " + e.ToString()))
-			}
-			combined.AppendSlice(partBytes.AsSlice())
+			partPaths.Push(self.PartPath(uploadId, spec.partNumber))
 		}
 
 		let compositeEtag = "\"" + hash.Sha256Hex(hashConcat.Build().Bytes()).Slice(0, 32) + "-" +
 			requestedParts.Len().ToString() + "\""
-		let meta = try store.PutObject(bucket, key, combined, PutObjectOptions{
+		// Stream staged part files directly into RS shards without allocating a duplicate combined buffer.
+		let meta = try store.PutObjectFromFiles(bucket, key, partPaths, totalSize, PutObjectOptions{
 			contentType: up.contentType
 			customMeta: up.customMeta
 			retainUntilUnix: up.retainUntilUnix

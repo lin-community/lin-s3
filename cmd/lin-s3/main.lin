@@ -184,6 +184,7 @@ pub fun Main() -> I64 {
 				return 1
 			}
 		}
+		var gmSrvOpt: ?lin_s3.SmartS3Server = .None
 		if wantsTlcp {
 			let gmSrv = match lin_s3.SmartS3Server.BindTlcp(srv, tlsMgr, tlcpListen, ingressCfg) {
 				.Ok(s) => s
@@ -199,8 +200,17 @@ pub fun Main() -> I64 {
 					return 1
 				}
 			}
+			gmSrvOpt = .Some(gmSrv)
 			Println("lin-s3 v0.3.0 smart-http TLCP 1.1 listening on tlcp://" + tlcpListen)
 		}
+		let sigGuard = lin_s3.InstallSignalShutdown((sigName: String) => {
+			Println("lin-s3: received " + sigName + ", shutting down gracefully...")
+			httpsSrv.Shutdown()
+			if let .Some(gmSrv) = gmSrvOpt {
+				gmSrv.Shutdown()
+			}
+		})
+		defer sigGuard.Close()
 		let mtlsTag = if tlsRequireClientAuth || tlsClientCa.Len() > 0 {
 			", mTLS=on"
 		} else {
@@ -233,6 +243,11 @@ pub fun Main() -> I64 {
 				return 1
 			}
 		}
+		let sigGuard = lin_s3.InstallSignalShutdown((sigName: String) => {
+			Println("lin-s3: received " + sigName + ", shutting down gracefully...")
+			gmSrv.Shutdown()
+		})
+		defer sigGuard.Close()
 		Println("lin-s3 v0.3.0 smart-http listening on tlcp://" + gmAddr + " (mode=" + mode +
 			", data=" + dataDir + ", RS=4+2, TLCP=1.1)")
 		if mode.ToAsciiLower() != "prod" {
@@ -254,6 +269,11 @@ pub fun Main() -> I64 {
 			return 1
 		}
 	}
+	let sigGuard = lin_s3.InstallSignalShutdown((sigName: String) => {
+		Println("lin-s3: received " + sigName + ", shutting down gracefully...")
+		httpSrv.Shutdown()
+	})
+	defer sigGuard.Close()
 	Println("lin-s3 v0.3.0 smart-http listening on http://" + listen + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2)")
 	if mode.ToAsciiLower() != "prod" {
 		Println("lin-s3 root access key: " + creds.0)

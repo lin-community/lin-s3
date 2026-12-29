@@ -21,6 +21,18 @@ pub struct S3ServerConfig {
 	pub autoHealOnRead: Bool = true
 	/// Maximum allowed single/multipart object size in bytes (defaults to `storage.MAX_OBJECT_BYTES` = 256 MiB).
 	pub maxObjectBytes: I64 = storage.MAX_OBJECT_BYTES
+	/// Optional GC soft memory limit (e.g. `"512MiB"`, `"2GiB"`, or `""` to defer to `LIN_MEMLIMIT`).
+	pub memoryLimit: String = ""
+}
+
+/// Zero-copy object GET dispatch plan bridging `S3Server` to `smart-http` (`SendFile` /
+/// `SendFileRange` for staged/direct files, or raw `List[U8]` vectored handoff via
+/// `smart_socket.Session.WriteVectoredPair` without duplicate `String` body copies).
+pub enum S3ObjectGetPayload {
+	NotModified(String)
+	InvalidRange(I64, s3_core.S3Error)
+	StagedFile(String, I64, I64, I64, storage.ObjectMeta, String)
+	DirectBytes(I64, List[U8], I64, I64, storage.ObjectMeta, String)
 }
 
 /// Prometheus metrics bundle exposed at `/metrics`.
@@ -450,6 +462,87 @@ def S3Server {
 			return .Err(s3_core.S3Error.AccessDenied("access key lacks '" + action + "' permission for bucket " + bucket))
 		}
 		.Ok(authRes.accessKey)
+	}
+
+	/// Zero-copy fast path for standard S3 `GET /{bucket}/{key}` requests (`smart-http` ingress).
+	///
+	/// Returns `.Ok(.None)` for non-object-GET routes so callers fall back to `HandleRequestSecure`.
+	/// For objects at or above `sendFileThresholdBytes` (`>= 0`), stages an immutable verified file
+	/// and returns `.StagedFile(...)` for kernel zero-copy `SendFile` / `SendFileRange`; for smaller
+	/// objects assembled directly from RS shards, returns `.DirectBytes(...)` (`List[U8]` slice)
+	/// avoiding intermediate `String.FromBytes` heap copies before `smart-http` `WriteVectoredPair`.
+	pub fun HandleGetObjectZeroCopy(
+		self,
+		req: http.Request,
+		sendFileThresholdBytes: I64,
+		reqId: String,
+	) -> ?S3ObjectGetPayload ! s3_core.S3Error {
+		_ = reqId
+		if req.method.ToAsciiUpper() != "GET" {
+			return .Ok(.None)
+		}
+		let pq = auth.SplitPathAndQuery(req.path)
+		let rawPath = pq.0
+		let rawQuery = pq.1
+		if rawPath == "/healthz" || rawPath == "/readyz" || rawPath == "/metrics" ||
+				rawPath == "/_console" || rawPath.StartsWith("/_console/") {
+			return .Ok(.None)
+		}
+		let queryPairs = auth.ParseQueryPairs(rawQuery)
+		if auth.HasQueryParam(queryPairs, "uploadId") || auth.HasQueryParam(queryPairs, "uploads") {
+			return .Ok(.None)
+		}
+		let bk = try SplitBucketAndKey(rawPath)
+		let bucket = bk.0
+		let key = bk.1
+		if bucket.Len() == 0 || key.Len() == 0 {
+			return .Ok(.None)
+		}
+
+		self.metrics.requestsTotal.Inc()
+		let nowUnix = time.SystemTime.Now().UnixSeconds()
+		_ = try self.AuthenticateS3Request(req, rawPath, queryPairs, bucket, "read", nowUnix)
+
+		let headMeta = try self.store.HeadObject(bucket, key)
+		if let .Some(inm) = auth.LookupHeaderCI(req.headers, "if-none-match") {
+			if IfNoneMatchMatches(inm, headMeta.etag) {
+				return .Ok(.Some(.NotModified(headMeta.etag)))
+			}
+		}
+
+		var status: I64 = 200
+		var rangeStart: I64 = 0
+		var rangeCount: I64 = headMeta.size
+		var contentRange = ""
+		if let .Some(rangeHdr) = auth.LookupHeaderCI(req.headers, "range") {
+			match ParseHttpByteRange(rangeHdr, headMeta.size) {
+				.Ok(br) => {
+					status = 206
+					rangeStart = br.start
+					rangeCount = br.end - br.start + 1
+					contentRange = "bytes " + br.start.ToString() + "-" + br.end.ToString() + "/" + headMeta.size.ToString()
+				}
+				.Err(re) => {
+					return .Ok(.Some(.InvalidRange(headMeta.size, re)))
+				}
+			}
+		}
+
+		if sendFileThresholdBytes >= 0 && headMeta.size > 0 && headMeta.size >= sendFileThresholdBytes {
+			let staged = try self.store.StageObjectFile(bucket, key, self.autoHealOnRead)
+			if staged.healedShards > 0 {
+				_ = self.metrics.healsTotal.Add(staged.healedShards as F64)
+			}
+			_ = self.metrics.bytesReadTotal.Add(rangeCount as F64)
+			return .Ok(.Some(.StagedFile(staged.path, status, rangeStart, rangeCount, staged.meta, contentRange)))
+		}
+
+		let readRes = try self.store.GetObject(bucket, key, self.autoHealOnRead)
+		if readRes.healedShards > 0 {
+			_ = self.metrics.healsTotal.Add(readRes.healedShards as F64)
+		}
+		_ = self.metrics.bytesReadTotal.Add(rangeCount as F64)
+		.Ok(.Some(.DirectBytes(status, readRes.data, rangeStart, rangeStart + rangeCount, readRes.meta, contentRange)))
 	}
 
 	/// Primary HTTP request dispatcher handling ops endpoints, `/_console/*`, and S3 API routes.

@@ -1,0 +1,9 @@
+//! GC-enabled target bridge for `std.runtime.SetMemoryLimit` (`Lin 0.22.0-rc.1`).
+
+@file:When(BuildTarget.HAS_GC)
+
+import std.runtime
+
+internal fun RuntimeSetMemoryLimit(limit: I64) -> I64 {
+	runtime.SetMemoryLimit(limit)
+}

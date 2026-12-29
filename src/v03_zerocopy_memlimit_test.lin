@@ -1,0 +1,238 @@
+//! Tests for `lin-s3` v0.3.1 `Lin 0.22.0-rc.1` & `smart-socket 0.2.3` zero-copy and
+//! container memory-limit dividends:
+//! - Kernel zero-copy `SendFile` & `SendFileRange` (`200` / `206` / `416` / `304`) for staged RS objects
+//! - Zero-copy binary RS-to-`WriteVectoredPair` handoff (`X-Lin-S3-ZeroCopy: vectored`)
+//! - Container GC soft memory limit (`LIN_MEMLIMIT` / `S3ServerConfig.memoryLimit` / `SetMemoryLimit`)
+
+import std.fs
+import std.net
+import std.os
+import std.strings
+import std.testing
+import std.time
+
+fun S3TestWriteAllTcp(var stream: net.TcpStream, data: Slice[U8]) -> Bool {
+	var pos: I64 = 0
+	for pos < data.Len() {
+		match stream.Write(data[pos..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return false
+				}
+				pos += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+fun S3TestReadHttpResponse(var stream: net.TcpStream) -> struct(String, List[U8]) {
+	let raw = List[U8].WithCapacity(4096)
+	var hdrEnd: I64 = -1
+	for hdrEnd < 0 {
+		let chunk = List[U8].WithCapacity(4096)
+		match stream.Read(chunk, 4096) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				raw.AppendSlice(chunk.AsSlice())
+			}
+			.Err(_) => break
+		}
+		let s = String.FromBytes(raw.AsSlice())
+		if let .Some(idx) = s.IndexOf("\r\n\r\n") {
+			hdrEnd = idx
+		}
+	}
+	if hdrEnd < 0 {
+		return .(String.FromBytes(raw.AsSlice()), [])
+	}
+	let headStr = String.FromBytes(raw.AsSlice()[0..hdrEnd])
+	var contentLen: I64 = 0
+	let lines = headStr.Split("\r\n")
+	var li: I64 = 1
+	for li < lines.Len() {
+		let lower = lines[li].ToAsciiLower()
+		if lower.StartsWith("content-length:") {
+			let v = lines[li].Slice(15, lines[li].Len()).Trim()
+			contentLen = I64.Parse(v) ?? 0
+		}
+		li += 1
+	}
+	let bodyStart = hdrEnd + 4
+	let body = List[U8].WithCapacity(contentLen)
+	if raw.Len() > bodyStart {
+		let avail = raw.Len() - bodyStart
+		let take = if avail > contentLen {
+			contentLen
+		} else {
+			avail
+		}
+		body.AppendSlice(raw.AsSlice()[bodyStart..bodyStart + take])
+	}
+	for body.Len() < contentLen {
+		let rem = contentLen - body.Len()
+		let want = if rem > 16384 { 16384 } else { rem }
+		match stream.Read(body, want) {
+			.Ok(n) => if n <= 0 {
+				break
+			}
+			.Err(_) => break
+		}
+	}
+	.(headStr, body)
+}
+
+@Test
+fun TestLinS3MemoryLimitParserAndApply(t: ^testing.Test) {
+	t.Equal(ParseMemoryLimitBytes("268435456"), .Some(268_435_456))
+	t.Equal(ParseMemoryLimitBytes("512MiB"), .Some(512 * 1024 * 1024))
+	t.Equal(ParseMemoryLimitBytes("2GiB"), .Some(2 * 1024 * 1024 * 1024))
+	t.Equal(ParseMemoryLimitBytes("128KiB"), .Some(128 * 1024))
+	t.Equal(ParseMemoryLimitBytes("off"), .Some(MEMORY_LIMIT_UNLIMITED))
+	t.Assert(ParseMemoryLimitBytes("").IsNone())
+	t.Assert(ParseMemoryLimitBytes("0").IsNone())
+	t.Assert(ParseMemoryLimitBytes("-10MiB").IsNone())
+	t.Assert(ParseMemoryLimitBytes("invalid").IsNone())
+
+	let prev = CurrentMemoryLimit()
+	defer {
+		_ = ApplyMemoryLimit(if prev == MEMORY_LIMIT_UNLIMITED {
+			"off"
+		} else {
+			prev.ToString()
+		})
+	}
+	let applied = t.AssertOk(ApplyMemoryLimit("512MiB"))
+	t.Equal(applied, .Some(512 * 1024 * 1024))
+	t.Equal(CurrentMemoryLimit(), 512 * 1024 * 1024)
+	t.Assert(ApplyMemoryLimit("nope").IsErr())
+}
+
+@Test
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun TestLinS3ZeroCopySendFileRangeAndVectoredHandoff(t: ^testing.Test) {
+	let dataDir = os.TempDir() + "/lin-s3-zerocopy-test-" + time.NowNanos().ToString()
+	t.AssertOk(fs.EnsureDir(dataDir))
+	defer {
+		_ = fs.RemoveAll(dataDir)
+	}
+
+	let s3 = t.AssertOk(S3Server.New(S3ServerConfig{
+		dataDir: dataDir
+		region: "us-east-1"
+		memoryLimit: "512MiB"
+		iam: IamBootstrapConfig{ mode: "dev" }
+	}))
+	defer s3.Close()
+
+	t.AssertOk(s3.store.CreateBucket("media"))
+	t.AssertOk(s3.iam.SetBucketVisibility("media", .PublicRead))
+
+	// 1. Store a 96 KiB binary object (>= 64 KiB threshold -> SendFile / SendFileRange fast path).
+	let bigLen: I64 = 98_304
+	let bigData = List[U8].WithCapacity(bigLen)
+	var i: I64 = 0
+	for i < bigLen {
+		bigData.Push((i * 29 + 11 & 0xFF) as U8)
+		i += 1
+	}
+	let bigMeta = t.AssertOk(s3.store.PutObject("media", "video/clip.bin", bigData, PutObjectOptions{ contentType: "application/octet-stream" }))
+
+	// 2. Store an 8 KiB binary object (< 64 KiB threshold -> direct RS-to-WriteVectoredPair handoff).
+	let smallLen: I64 = 8192
+	let smallData = List[U8].WithCapacity(smallLen)
+	var j: I64 = 0
+	for j < smallLen {
+		smallData.Push((j * 7 + 3 & 0xFF) as U8)
+		j += 1
+	}
+	_ = t.AssertOk(s3.store.PutObject(
+		"media",
+		"thumbs/icon.bin",
+		smallData,
+		PutObjectOptions{ contentType: "application/octet-stream" },
+	))
+
+	var ingressCfg = S3IngressConfig.Default()
+	ingressCfg.sendFileThresholdBytes = 65_536
+	let srv = t.AssertOk(SmartS3Server.BindHttp(s3, "127.0.0.1:0", ingressCfg))
+	t.AssertOk(srv.Start())
+	defer srv.Shutdown()
+
+	var cli = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), srv.Port())))
+	defer cli.Close()
+	cli.SetReadTimeout(time.Duration.FromMillis(5000))
+	cli.SetWriteTimeout(time.Duration.FromMillis(5000))
+
+	// A. Full GET of 96 KiB object -> kernel zero-copy SendFile!
+	let reqBig = "GET /media/video/clip.bin HTTP/1.1\r\nHost: s3.local\r\n\r\n"
+	t.Assert(S3TestWriteAllTcp(var cli, reqBig.Bytes()))
+	let .(h1, b1) = S3TestReadHttpResponse(var cli)
+	t.Assert(h1.Contains("HTTP/1.1 200 OK"), "expected 200 OK, got: " + h1)
+	t.Assert(h1.Contains("X-Lin-S3-ZeroCopy: sendfile"), "expected sendfile mode, got: " + h1)
+	t.Assert(h1.Contains("ETag: " + bigMeta.etag))
+	t.Equal(b1.Len(), bigLen)
+	var bi: I64 = 0
+	for bi < bigLen {
+		if b1[bi] != bigData[bi] {
+			t.Fail("SendFile S3 object mismatch at " + bi.ToString())
+			break
+		}
+		bi += 1
+	}
+
+	// Verify staged file exists and second StageObjectFile call hits cache.
+	let staged = t.AssertOk(s3.store.StageObjectFile("media", "video/clip.bin", true))
+	t.Assert(staged.cacheHit, "expected second StageObjectFile call to reuse staged file")
+	t.Assert(fs.Exists(staged.path))
+
+	// B. Partial Range GET [4096..36863] on SAME keep-alive connection -> SendFileRange 206!
+	let rStart: I64 = 4096
+	let rEnd: I64 = 36_863
+	let rLen = rEnd - rStart + 1
+	let reqRange = "GET /media/video/clip.bin HTTP/1.1\r\nHost: s3.local\r\nRange: bytes=4096-36863\r\n\r\n"
+	t.Assert(S3TestWriteAllTcp(var cli, reqRange.Bytes()))
+	let .(h2, b2) = S3TestReadHttpResponse(var cli)
+	t.Assert(h2.Contains("HTTP/1.1 206 Partial Content"), "expected 206, got: " + h2)
+	t.Assert(h2.Contains("Content-Range: bytes 4096-36863/98304"))
+	t.Assert(h2.Contains("X-Lin-S3-ZeroCopy: sendfile"))
+	t.Equal(b2.Len(), rLen)
+	var ri: I64 = 0
+	for ri < rLen {
+		if b2[ri] != bigData[rStart + ri] {
+			t.Fail("SendFileRange S3 object mismatch at " + ri.ToString())
+			break
+		}
+		ri += 1
+	}
+
+	// C. Conditional GET If-None-Match -> 304 Not Modified.
+	let req304 = "GET /media/video/clip.bin HTTP/1.1\r\nHost: s3.local\r\nIf-None-Match: " + bigMeta.etag + "\r\n\r\n"
+	t.Assert(S3TestWriteAllTcp(var cli, req304.Bytes()))
+	let .(h3, b3) = S3TestReadHttpResponse(var cli)
+	t.Assert(h3.Contains("HTTP/1.1 304"), "expected 304, got: " + h3)
+	t.Equal(b3.Len(), 0)
+
+	// D. Small 8 KiB object -> direct RS-to-WriteVectoredPair handoff without String copy!
+	let reqSmall = "GET /media/thumbs/icon.bin HTTP/1.1\r\nHost: s3.local\r\nConnection: close\r\n\r\n"
+	t.Assert(S3TestWriteAllTcp(var cli, reqSmall.Bytes()))
+	let .(h4, b4) = S3TestReadHttpResponse(var cli)
+	t.Assert(h4.Contains("HTTP/1.1 200 OK"), "expected 200 OK, got: " + h4)
+	t.Assert(h4.Contains("X-Lin-S3-ZeroCopy: vectored"), "expected vectored mode, got: " + h4)
+	t.Equal(b4.Len(), smallLen)
+	var si: I64 = 0
+	for si < smallLen {
+		if b4[si] != smallData[si] {
+			t.Fail("Vectored S3 object mismatch at " + si.ToString())
+			break
+		}
+		si += 1
+	}
+
+	// E. DeleteObject removes the staged SendFile cache file cleanly.
+	t.AssertOk(s3.store.DeleteObject("media", "video/clip.bin", time.SystemTime.Now().UnixSeconds()))
+	t.Assert(!fs.Exists(staged.path), "DeleteObject must remove stale staged SendFile cache")
+}

@@ -14,6 +14,7 @@ import smart_http
 import std.http
 import std.net
 import std.strings
+import uuid
 
 /// Configuration for the `smart-http` S3 ingress adapter (`v0.3`).
 pub struct S3IngressConfig {
@@ -35,8 +36,12 @@ pub struct S3IngressConfig {
 	pub ctxPoolCap: I64 = 256
 	/// Enables `TCP_NODELAY` for zero-delay `p=1` S3 responses.
 	pub noDelay: Bool = true
+	/// Byte threshold above which object GET / Range responses use kernel zero-copy `SendFile` /
+	/// `SendFileRange` via staged object files (`0` = all non-empty objects; `< 0` = always use
+	/// direct RS-to-`WriteVectoredPair` binary handoff). Defaults to 64 KiB.
+	pub sendFileThresholdBytes: I64 = 65_536
 	/// Outbound `Server` header stamped by `smart-http`.
-	pub serverHeader: String = "lin-s3/0.3.0"
+	pub serverHeader: String = "lin-s3/0.3.1"
 }
 
 def S3IngressConfig {
@@ -173,22 +178,115 @@ pub fun WriteS3ResponseToCtx(var ctx: smart_http.RequestCtx, resp: http.Response
 	}
 }
 
+fun StampS3ObjectMetaHeaders(
+	var ctx: smart_http.RequestCtx,
+	meta: storage.ObjectMeta,
+	contentRange: String,
+	reqId: String,
+	zeroCopyMode: String,
+) {
+	ctx.SetHeader("ETag", meta.etag)
+	ctx.SetHeader("Accept-Ranges", "bytes")
+	ctx.SetHeader("Last-Modified", meta.lastModifiedIso)
+	ctx.SetHeader("x-amz-request-id", reqId)
+	ctx.SetHeader("X-Lin-S3-ZeroCopy", zeroCopyMode)
+	if contentRange.Len() > 0 {
+		ctx.SetHeader("Content-Range", contentRange)
+	}
+	for mk, mv in meta.customMeta {
+		let k = "x-amz-meta-" + mk
+		if smart_http.IsSafeOutboundHeader(k, mv) {
+			ctx.SetHeader(k, mv)
+		}
+	}
+	if meta.lockMode.Len() > 0 && meta.retainUntilUnix > 0 {
+		ctx.SetHeader("x-amz-object-lock-mode", meta.lockMode)
+		ctx.SetHeader("x-amz-object-lock-retain-until-date", s3_core.FormatIso8601Utc(meta.retainUntilUnix))
+	}
+}
+
+/// Writes an `api.S3ObjectGetPayload` directly into `var ctx`, using kernel zero-copy
+/// `ctx.SendFile` / `ctx.SendFileRange` for staged files or direct `List[U8]` slice handoff
+/// for RS-assembled payloads (transmitted via `smart-http`'s `WriteVectoredPair`).
+pub fun WriteS3ObjectGetToCtx(var ctx: smart_http.RequestCtx, payload: api.S3ObjectGetPayload, reqId: String) {
+	match payload {
+		.NotModified(etag) => {
+			ctx.SetStatus(304)
+			ctx.SetHeader("ETag", etag)
+			ctx.SetHeader("x-amz-request-id", reqId)
+		}
+		.InvalidRange(totalSize, err) => {
+			let r416 = api.ErrorXmlResponse(err, reqId)
+			r416.headers.Set("Content-Range", "bytes */" + totalSize.ToString())
+			WriteS3ResponseToCtx(var ctx, r416)
+		}
+		.StagedFile(path, status, offset, count, meta, contentRange) => {
+			StampS3ObjectMetaHeaders(var ctx, meta, contentRange, reqId, "sendfile")
+			let sfRes = if status == 206 {
+				ctx.SendFileRange(206, path, offset, count, meta.contentType)
+			} else {
+				ctx.SendFile(path, meta.contentType)
+			}
+			if let .Err(e) = sfRes {
+				let err = s3_core.S3Error.Internal("sendfile dispatch failed: " + e.ToString())
+				WriteS3ResponseToCtx(var ctx, api.ErrorXmlResponse(err, reqId))
+			}
+		}
+		.DirectBytes(status, data, start, endExcl, meta, contentRange) => {
+			ctx.SetStatus(status)
+			ctx.SetContentType(meta.contentType)
+			StampS3ObjectMetaHeaders(var ctx, meta, contentRange, reqId, "vectored")
+			if endExcl > start && endExcl <= data.Len() {
+				ctx.WriteBytes(data.AsSlice()[start..endExcl])
+			}
+		}
+	}
+}
+
+fun DispatchS3RequestToCtx(
+	s3: api.S3Server,
+	req: http.Request,
+	var ctx: smart_http.RequestCtx,
+	sendFileThresholdBytes: I64,
+) {
+	if req.method.ToAsciiUpper() == "GET" {
+		let reqId = uuid.NewV7().ToString()
+		match s3.HandleGetObjectZeroCopy(req, sendFileThresholdBytes, reqId) {
+			.Ok(.Some(payload)) => {
+				WriteS3ObjectGetToCtx(var ctx, payload, reqId)
+				return
+			}
+			.Ok(.None) => {}
+			.Err(err) => {
+				WriteS3ResponseToCtx(var ctx, api.ErrorXmlResponse(err, reqId))
+				return
+			}
+		}
+	}
+	let resp = s3.HandleRequestSecure(req, ctx.IsTls())
+	WriteS3ResponseToCtx(var ctx, resp)
+}
+
 /// Buffered `smart_http.HttpHandler` adapter wrapping `api.S3Server` (useful for Sans-IO engines & benches).
 pub struct SmartS3Handler {
 	pub s3: api.S3Server
+	pub sendFileThresholdBytes: I64 = 65_536
 }
 
 def SmartS3Handler {
 	pub fun New(s3: api.S3Server) -> SmartS3Handler {
-		SmartS3Handler{ s3: s3 }
+		SmartS3Handler{ s3: s3; sendFileThresholdBytes: 65_536 }
+	}
+
+	pub fun NewWithSendFileThreshold(s3: api.S3Server, sendFileThresholdBytes: I64) -> SmartS3Handler {
+		SmartS3Handler{ s3: s3; sendFileThresholdBytes: sendFileThresholdBytes }
 	}
 }
 
 def SmartS3Handler: smart_http.HttpHandler {
 	pub fun ServeHttp(self, var ctx: smart_http.RequestCtx) {
 		let req = RequestCtxToS3Request(ctx, ctx.Body())
-		let resp = self.s3.HandleRequestSecure(req, ctx.IsTls())
-		WriteS3ResponseToCtx(var ctx, resp)
+		DispatchS3RequestToCtx(self.s3, req, var ctx, self.sendFileThresholdBytes)
 	}
 }
 
@@ -204,6 +302,7 @@ struct S3StreamSlot {
 pub struct S3StreamUploadDispatcher {
 	s3: api.S3Server
 	maxBodyBytes: I64
+	sendFileThresholdBytes: I64
 	slots: Mutex[Map[I64, ^S3StreamSlot]]
 	streamedChunks: ^atomic.I64
 	streamedBytes: ^atomic.I64
@@ -211,9 +310,18 @@ pub struct S3StreamUploadDispatcher {
 
 def S3StreamUploadDispatcher {
 	pub fun New(s3: api.S3Server, maxBodyBytes: I64) -> S3StreamUploadDispatcher {
+		S3StreamUploadDispatcher.NewWithSendFileThreshold(s3, maxBodyBytes, 65_536)
+	}
+
+	pub fun NewWithSendFileThreshold(
+		s3: api.S3Server,
+		maxBodyBytes: I64,
+		sendFileThresholdBytes: I64,
+	) -> S3StreamUploadDispatcher {
 		S3StreamUploadDispatcher{
 			s3: s3
 			maxBodyBytes: maxBodyBytes
+			sendFileThresholdBytes: sendFileThresholdBytes
 			slots: Mutex[Map[I64, ^S3StreamSlot]].New(Map[I64, ^S3StreamSlot].New())
 			streamedChunks: box atomic.I64.New(0)
 			streamedBytes: box atomic.I64.New(0)
@@ -306,13 +414,11 @@ def S3StreamUploadDispatcher {
 						}
 						let req = RequestCtxToS3Request(ctx, (*slot).buf.AsSlice())
 						_ = smart_http.ZeroizeBytes((*slot).buf)
-						let resp = self.s3.HandleRequestSecure(req, ctx.IsTls())
-						WriteS3ResponseToCtx(var ctx, resp)
+						DispatchS3RequestToCtx(self.s3, req, var ctx, self.sendFileThresholdBytes)
 					}
 					.None => {
 						let req = RequestCtxToS3Request(ctx, ctx.Body())
-						let resp = self.s3.HandleRequestSecure(req, ctx.IsTls())
-						WriteS3ResponseToCtx(var ctx, resp)
+						DispatchS3RequestToCtx(self.s3, req, var ctx, self.sendFileThresholdBytes)
 					}
 				}
 			}
@@ -349,8 +455,8 @@ def SmartS3Server {
 	pub fun BindHttp(s3: api.S3Server, listenAddr: String, cfg: S3IngressConfig) -> SmartS3Server ! s3_core.S3Error {
 		let .(host, port) = try SplitListenAddr(listenAddr)
 		let httpCfg = BuildS3HttpServerConfig(cfg)
-		let disp = S3StreamUploadDispatcher.New(s3, cfg.maxBodyBytes)
-		let fallback = SmartS3Handler.New(s3)
+		let disp = S3StreamUploadDispatcher.NewWithSendFileThreshold(s3, cfg.maxBodyBytes, cfg.sendFileThresholdBytes)
+		let fallback = SmartS3Handler.NewWithSendFileThreshold(s3, cfg.sendFileThresholdBytes)
 		var srv = smart_http.SmartHttpServer
 			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { fallback.ServeHttp(var ctx) })
 			.WithStreamBodyHandler(disp.AsStreamHandler())
@@ -378,8 +484,8 @@ def SmartS3Server {
 		}
 		let .(host, port) = try SplitListenAddr(listenAddr)
 		let httpCfg = BuildS3HttpServerConfig(cfg)
-		let disp = S3StreamUploadDispatcher.New(s3, cfg.maxBodyBytes)
-		let fallback = SmartS3Handler.New(s3)
+		let disp = S3StreamUploadDispatcher.NewWithSendFileThreshold(s3, cfg.maxBodyBytes, cfg.sendFileThresholdBytes)
+		let fallback = SmartS3Handler.NewWithSendFileThreshold(s3, cfg.sendFileThresholdBytes)
 		var srv = smart_http.SmartHttpServer
 			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { fallback.ServeHttp(var ctx) })
 			.WithStreamBodyHandler(disp.AsStreamHandler())
@@ -408,8 +514,8 @@ def SmartS3Server {
 		}
 		let .(host, port) = try SplitListenAddr(listenAddr)
 		let httpCfg = BuildS3HttpServerConfig(cfg)
-		let disp = S3StreamUploadDispatcher.New(s3, cfg.maxBodyBytes)
-		let fallback = SmartS3Handler.New(s3)
+		let disp = S3StreamUploadDispatcher.NewWithSendFileThreshold(s3, cfg.maxBodyBytes, cfg.sendFileThresholdBytes)
+		let fallback = SmartS3Handler.NewWithSendFileThreshold(s3, cfg.sendFileThresholdBytes)
 		var srv = smart_http.SmartHttpServer
 			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { fallback.ServeHttp(var ctx) })
 			.WithStreamBodyHandler(disp.AsStreamHandler())

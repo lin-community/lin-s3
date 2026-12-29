@@ -16,6 +16,10 @@ import lin_s3.tls as s3_tls
 
 // --- core ---
 pub alias S3Error = s3_core.S3Error
+pub alias MEMORY_LIMIT_UNLIMITED = s3_core.MEMORY_LIMIT_UNLIMITED
+pub alias ParseMemoryLimitBytes = s3_core.ParseMemoryLimitBytes
+pub alias CurrentMemoryLimit = s3_core.CurrentMemoryLimit
+pub alias ApplyMemoryLimit = s3_core.ApplyMemoryLimit
 pub alias ReasonText = s3_core.ReasonText
 pub alias ValidateBucketName = s3_core.ValidateBucketName
 pub alias SortStringList = s3_core.SortStringList
@@ -30,6 +34,7 @@ pub alias ParseFixedDigits = s3_core.ParseFixedDigits
 pub alias ObjectMeta = storage.ObjectMeta
 pub alias BucketMeta = storage.BucketMeta
 pub alias ObjectReadResult = storage.ObjectReadResult
+pub alias StagedObjectFile = storage.StagedObjectFile
 pub alias ListObjectsResult = storage.ListObjectsResult
 pub alias DiskStatus = storage.DiskStatus
 pub alias HealReport = storage.HealReport
@@ -96,6 +101,7 @@ pub alias HandleConsoleRequestSecure = console.HandleConsoleRequestSecure
 
 // --- api ---
 pub alias S3ServerConfig = api.S3ServerConfig
+pub alias S3ObjectGetPayload = api.S3ObjectGetPayload
 pub alias S3Metrics = api.S3Metrics
 pub alias S3Server = api.S3Server
 pub alias ByteRange = api.ByteRange
@@ -143,6 +149,7 @@ pub alias BuildS3HttpLimits = ingress.BuildS3HttpLimits
 pub alias BuildS3HttpServerConfig = ingress.BuildS3HttpServerConfig
 pub alias RequestCtxToS3Request = ingress.RequestCtxToS3Request
 pub alias WriteS3ResponseToCtx = ingress.WriteS3ResponseToCtx
+pub alias WriteS3ObjectGetToCtx = ingress.WriteS3ObjectGetToCtx
 @When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
 pub alias SignalShutdownGuard = ingress.SignalShutdownGuard
 @When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))

@@ -22,6 +22,7 @@ pub fun Main() -> I64 {
 	let rootPass = os.LookupEnv("LIN_S3_ROOT_PASSWORD") ?? ""
 	let totpSecret = os.LookupEnv("LIN_S3_TOTP_SECRET") ?? ""
 	var iamWalKey = os.LookupEnv("LIN_S3_IAM_WAL_KEY") ?? ""
+	var memoryLimit = ""
 
 	var tlsCert = os.LookupEnv("LIN_S3_TLS_CERT") ?? ""
 	var tlsKey = os.LookupEnv("LIN_S3_TLS_KEY") ?? ""
@@ -54,6 +55,13 @@ pub fun Main() -> I64 {
 			i += 2
 		} else if a == "--iam-wal-key" && i + 1 < args.Len() {
 			iamWalKey = args[i + 1]
+			i += 2
+		} else if a == "--memory-limit" {
+			if i + 1 >= args.Len() {
+				Println("lin-s3: --memory-limit requires a size argument (e.g. 512MiB)")
+				return 1
+			}
+			memoryLimit = args[i + 1].Trim()
 			i += 2
 		} else if a == "--tls-cert" && i + 1 < args.Len() {
 			tlsCert = args[i + 1]
@@ -89,7 +97,7 @@ pub fun Main() -> I64 {
 			tlcpRequireClientAuth = true
 			i += 1
 		} else if a == "--help" || a == "-h" {
-			Println("Usage: lin-s3 [--listen host:port] [--data-dir ./data] [--mode dev|prod] [--region us-east-1]")
+			Println("Usage: lin-s3 [--listen host:port] [--data-dir ./data] [--mode dev|prod] [--region us-east-1] [--memory-limit 512MiB]")
 			Println("  IAM WAL:  [--iam-wal-key <secret>] (env: LIN_S3_IAM_WAL_KEY)")
 			Println("  TLS 1.3:  [--tls-cert pem] [--tls-key pem] [--tls-client-ca pem] [--tls-require-client-auth]")
 			Println("  TLCP 1.1: [--tlcp-listen host:port] [--tlcp-sign-cert der|pem] [--tlcp-sign-key raw32]")
@@ -154,12 +162,21 @@ pub fun Main() -> I64 {
 	let cfg = lin_s3.S3ServerConfig{
 		dataDir: dataDir
 		region: region
+		memoryLimit: memoryLimit
 		iam: lin_s3.IamBootstrapConfig{
 			mode: mode
 			rootAccessKey: rootUser
 			rootPassword: rootPass
 			totpSecretBase32: totpSecret
 			walEncryptionKey: iamWalKey
+		}
+	}
+	match lin_s3.ApplyMemoryLimit(cfg.memoryLimit) {
+		.Ok(.Some(bytes)) => Println("lin-s3: GC soft memory limit set to " + bytes.ToString() + " bytes")
+		.Ok(.None) => {}
+		.Err(e) => {
+			Println("lin-s3 invalid memory limit: " + e.ToString())
+			return 1
 		}
 	}
 	let srv = match lin_s3.S3Server.New(cfg) {

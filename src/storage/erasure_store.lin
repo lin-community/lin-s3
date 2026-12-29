@@ -103,6 +103,15 @@ pub struct ObjectReadResult {
 	pub healedShards: I64
 }
 
+/// Result returned by `ErasureStore.StageObjectFile` for kernel zero-copy `SendFile` / `SendFileRange`.
+pub struct StagedObjectFile {
+	pub path: String
+	pub meta: ObjectMeta
+	pub reconstructed: Bool
+	pub healedShards: I64
+	pub cacheHit: Bool
+}
+
 /// Page returned by `ErasureStore.ListObjectsV2`.
 pub struct ListObjectsResult {
 	pub bucket: String
@@ -1042,6 +1051,44 @@ def ErasureStore {
 		})
 	}
 
+	/// Returns the content-addressed staging file path under `<dataDir>/.staged/` for `(bucket, key, etag)`.
+	pub fun StagedObjectPath(self, bucket: String, key: String, etag: String) -> String {
+		let tag = hash.Sha256Hex((bucket + "\0" + key + "\0" + etag).Bytes())
+		path.Path.New(self.dataDir).Join(".staged").Join(tag + ".obj").AsString()
+	}
+
+	/// Ensures an immutable, integrity-verified on-disk file exists for `(bucket, key)` so
+	/// `smart-http` can transmit full GET and `206` Range responses via kernel zero-copy
+	/// `SendFile` / `SendFileRange` without re-reading or duplicating full object buffers on the heap.
+	pub fun StageObjectFile(self, bucket: String, key: String, autoHeal: Bool) -> StagedObjectFile ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		_ = try self.HeadBucket(bucket)
+		let meta = try self.HeadObject(bucket, key)
+		let stagedPath = self.StagedObjectPath(bucket, key, meta.etag)
+		if let .Ok(st) = fs.Stat(stagedPath) {
+			if st.isFile && st.size == meta.size {
+				return .Ok(StagedObjectFile{
+					path: stagedPath
+					meta: meta
+					reconstructed: false
+					healedShards: 0
+					cacheHit: true
+				})
+			}
+		}
+		let readRes = try self.GetObject(bucket, key, autoHeal)
+		let finalPath = self.StagedObjectPath(bucket, key, readRes.meta.etag)
+		try AtomicWriteBytes(finalPath, readRes.data.AsSlice())
+		.Ok(StagedObjectFile{
+			path: finalPath
+			meta: readRes.meta
+			reconstructed: readRes.reconstructed
+			healedShards: readRes.healedShards
+			cacheHit: false
+		})
+	}
+
 	/// Explicitly checks and heals all 6 shards and metadata files of `(bucket, key)`.
 	pub fun HealObject(self, bucket: String, key: String) -> HealReport ! s3_core.S3Error {
 		var rep = HealReport{ scannedObjects: 1 }
@@ -1106,12 +1153,14 @@ def ErasureStore {
 		try ValidateObjectKey(key)
 		_ = try self.HeadBucket(bucket)
 
+		var oldEtag = ""
 		match self.HeadObject(bucket, key) {
 			.Ok(meta) => {
 				if meta.retainUntilUnix > nowUnix {
 					return .Err(s3_core.S3Error.AccessDenied("object is WORM-locked (" + meta.lockMode + ") until " +
 						s3_core.FormatIso8601Utc(meta.retainUntilUnix)))
 				}
+				oldEtag = meta.etag
 			}
 			.Err(e) => {
 				if e.code == "NoSuchKey" {
@@ -1127,6 +1176,9 @@ def ErasureStore {
 			_ = fs.Remove(self.ShardPath(d, bucket, key))
 			_ = fs.Remove(self.MetaPath(d, bucket, key))
 			d += 1
+		}
+		if oldEtag.Len() > 0 {
+			_ = fs.Remove(self.StagedObjectPath(bucket, key, oldEtag))
 		}
 		var guard = self.index.Write()
 		if let .Some(objMap) = guard.Get().objects.Get(bucket) {

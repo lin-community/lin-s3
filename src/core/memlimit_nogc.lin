@@ -1,0 +1,8 @@
+//! Safe no-op memory-limit fallback for non-GC targets.
+
+@file:When(!BuildTarget.HAS_GC)
+
+internal fun RuntimeSetMemoryLimit(limit: I64) -> I64 {
+	_ = limit
+	0x7FFFFFFFFFFFFFFF
+}

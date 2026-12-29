@@ -1,0 +1,97 @@
+//! Container GC soft memory limit (`LIN_MEMLIMIT` / `S3ServerConfig.memoryLimit`) parser
+//! and runtime configurator backed by `Lin 0.22.0-rc.1` `std.runtime.SetMemoryLimit`.
+//!
+//! Crucial for S3 servers running under Kubernetes / container memory limits: parses raw
+//! bytes (`268435456`), binary/SI suffixes (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`,
+//! `G`/`GB`/`GiB`, `T`/`TB`/`TiB`, case-insensitive), and `"off"`/`"unlimited"`.
+//! Degrades cleanly on WASI / non-GC targets.
+
+import std.os
+import std.strings
+
+/// Sentinel disabling the GC soft memory limit (`I64.MAX`).
+pub const MEMORY_LIMIT_UNLIMITED: I64 = 0x7FFFFFFFFFFFFFFF
+
+/// Parses a human-readable memory limit string into bytes (`> 0`).
+pub fun ParseMemoryLimitBytes(spec: String) -> ?I64 {
+	let trimmed = spec.Trim()
+	if trimmed.Len() == 0 {
+		return .None
+	}
+	let lower = trimmed.ToAsciiLower()
+	if lower == "off" || lower == "unlimited" {
+		return .Some(MEMORY_LIMIT_UNLIMITED)
+	}
+	let raw = lower.Bytes()
+	let n = raw.Len()
+	var i: I64 = 0
+	var val: I64 = 0
+	var digits: I64 = 0
+	for i < n {
+		let b = raw[i]
+		if b >= b'0' && b <= b'9' {
+			let d = (b - b'0') as I64
+			if val > (MEMORY_LIMIT_UNLIMITED - d) / 10 {
+				return .None
+			}
+			val = val * 10 + d
+			digits += 1
+			i += 1
+		} else {
+			break
+		}
+	}
+	if digits == 0 || val <= 0 {
+		return .None
+	}
+	for i < n && (raw[i] == b' ' || raw[i] == b'\t') {
+		i += 1
+	}
+	let suffix = if i < n { lower.Slice(i, n).Trim() } else { "" }
+	let mult: I64 = if suffix.Len() == 0 || suffix == "b" {
+		1
+	} else if suffix == "k" || suffix == "kb" || suffix == "kib" {
+		1024
+	} else if suffix == "m" || suffix == "mb" || suffix == "mib" {
+		1024 * 1024
+	} else if suffix == "g" || suffix == "gb" || suffix == "gib" {
+		1024 * 1024 * 1024
+	} else if suffix == "t" || suffix == "tb" || suffix == "tib" {
+		1024 * 1024 * 1024 * 1024
+	} else {
+		return .None
+	}
+	if mult > 1 && val > MEMORY_LIMIT_UNLIMITED / mult {
+		return .None
+	}
+	.Some(val * mult)
+}
+
+/// Returns the current GC soft memory limit in bytes (`MEMORY_LIMIT_UNLIMITED` when disabled
+/// or on WASI/non-GC targets).
+pub fun CurrentMemoryLimit() -> I64 {
+	RuntimeSetMemoryLimit(-1)
+}
+
+/// Applies a GC soft memory limit from `configLimit` (or falls back to the `LIN_MEMLIMIT`
+/// environment variable when `configLimit` is empty).
+pub fun ApplyMemoryLimit(configLimit: String) -> ?I64 ! S3Error {
+	let cfgTrimmed = configLimit.Trim()
+	let effective = if cfgTrimmed.Len() > 0 {
+		cfgTrimmed
+	} else {
+		(os.LookupEnv("LIN_MEMLIMIT") ?? "").Trim()
+	}
+	if effective.Len() == 0 {
+		return .Ok(.None)
+	}
+	let limitBytes = match ParseMemoryLimitBytes(effective) {
+		.Some(v) => v
+		.None => return .Err(S3Error.BadRequest(
+			"InvalidArgument",
+			"invalid memory limit '" + effective + "' (expected positive bytes or KiB/MiB/GiB/TiB/off)",
+		))
+	}
+	_ = RuntimeSetMemoryLimit(limitBytes)
+	.Ok(.Some(limitBytes))
+}

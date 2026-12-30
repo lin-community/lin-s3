@@ -189,7 +189,7 @@ def S3Server {
 			hdrs.Set("Accept-Ranges", "bytes")
 			hdrs.Set("Last-Modified", meta.lastModifiedIso)
 			hdrs.Set("x-amz-request-id", reqId)
-			hdrs.Set("Server", "lin-s3/0.3.3")
+			hdrs.Set("Server", "lin-s3/0.3.6")
 			if contentRange.Len() > 0 {
 				hdrs.Set("Content-Range", contentRange)
 			}

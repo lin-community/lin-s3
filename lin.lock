@@ -157,7 +157,7 @@ rev = "f67dfe25ef2a9898e4ac0188f19702a2b45becf7"
 pkg = "lin-community/smart-http"
 version = "0.2.0"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["bytes", "smart_socket"]
+deps = ["bytes", "smart_socket", "tlcp", "tls"]
 
 [[package]]
 name = "smart_socket"

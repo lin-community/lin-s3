@@ -38,7 +38,7 @@ pub struct S3IngressConfig {
 	/// direct RS-to-`WriteVectoredPair` binary handoff). Defaults to 64 KiB.
 	pub sendFileThresholdBytes: I64 = 65_536
 	/// Outbound `Server` header stamped by `smart-http`.
-	pub serverHeader: String = "lin-s3/0.3.3"
+	pub serverHeader: String = "lin-s3/0.3.6"
 }
 
 def S3IngressConfig {

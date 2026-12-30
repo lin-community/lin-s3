@@ -436,3 +436,58 @@ fun TestS3ApiEndToEndCrudRangeWormMultipartAndMetrics(t: ^testing.Test) {
 	t.Equal(getMulti.status, 200)
 	t.Equal(getMulti.body, "PART-ONE|PART-TWO|PART-THREE")
 }
+
+@Test
+fun TestWindowsSafeDiskKeyEncodingRoundtrip(t: ^testing.Test) {
+	// Verify encoding preserves `/` and escapes `%`, Windows-forbidden chars, and trailing `.` / space.
+	t.Equal(
+		storage.EncodeDiskKeyPath("dir./a<b>c:d?e*f\"g|h%i /end."),
+		"dir%2E/a%3Cb%3Ec%3Ad%3Fe%2Af%22g%7Ch%25i%20/end%2E",
+	)
+	t.Equal(storage.EncodeDiskKeyPath("a<script>x</script>.txt"), "a%3Cscript%3Ex%3C/script%3E.txt")
+	t.Equal(storage.EncodeDiskKeyPath("photos/2026/lin-logo.png"), "photos/2026/lin-logo.png")
+
+	let dir = t.TempDir()
+	let store = t.AssertOk(ErasureStore.Open(dir))
+	t.AssertOk(store.CreateBucket("win-keys"))
+
+	let keys = [
+		"a<b>c:d?e*f\"g|h%i.txt", "xss/a<script>x</script>.txt", "seg./trail /file.",
+		"literal%3Cencoded.txt",
+	]
+	let payloads = ["payload-forbidden", "payload-xss", "payload-trailing", "payload-percent"]
+
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		let data = List[U8].WithCapacity(payloads[i].Len())
+		data.AppendSlice(payloads[i].Bytes())
+		let meta = t.AssertOk(store.PutObject("win-keys", k, data, PutObjectOptions{}))
+		t.Equal(meta.key, k)
+		t.Equal(t.AssertOk(store.HeadObject("win-keys", k)).key, k)
+		let got = t.AssertOk(store.GetObject("win-keys", k, true))
+		t.Equal(got.meta.key, k)
+		t.Equal(String.FromBytes(got.data.AsSlice()), payloads[i])
+		i += 1
+	}
+
+	// ReloadIndexFromDisk must restore exact original logical meta.key values from `.meta.json`.
+	t.AssertOk(store.ReloadIndexFromDisk())
+	let listed = t.AssertOk(store.ListObjectsV2("win-keys", "", "", "", 100))
+	t.Equal(listed.contents.Len(), keys.Len())
+
+	i = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		let head = t.AssertOk(store.HeadObject("win-keys", k))
+		t.Equal(head.key, k)
+		let got = t.AssertOk(store.GetObject("win-keys", k, true))
+		t.Equal(String.FromBytes(got.data.AsSlice()), payloads[i])
+		t.AssertOk(store.DeleteObject("win-keys", k, 0))
+		t.Assert(store.HeadObject("win-keys", k).IsErr())
+		i += 1
+	}
+
+	let afterDel = t.AssertOk(store.ListObjectsV2("win-keys", "", "", "", 100))
+	t.Equal(afterDel.contents.Len(), 0)
+}

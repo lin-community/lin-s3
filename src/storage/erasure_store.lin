@@ -9,6 +9,47 @@ import std.path
 import std.sync
 import std.time
 
+const DISK_KEY_HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
+
+/// Encodes an S3 object key into a Windows/NTFS-safe relative filesystem path while
+/// preserving `/` path separators and ordinary characters.
+///
+/// Percent-encodes `%`, Windows-forbidden bytes (`<`, `>`, `:`, `"`, `\`, `|`, `?`, `*`),
+/// control bytes (`< 0x20` or `0x7F`), and any trailing `.` or space in a path segment.
+/// Logical `ObjectMeta.key` values in `.meta.json` are never altered.
+pub fun EncodeDiskKeyPath(key: String) -> String {
+	let src = key.Bytes()
+	let n = src.Len()
+	let out = List[U8].WithCapacity(n)
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || src[i] == b'/' {
+			var j = segStart
+			for j < i {
+				let b = src[j]
+				let isTrailing = j == i - 1 && (b == b'.' || b == b' ')
+				let isForbidden = b == b'%' || b == b'<' || b == b'>' || b == b':' || b == b'"' || b == b'\\' ||
+					b == b'|' || b == b'?' || b == b'*' || b < 0x20u8 || b == 0x7Fu8
+				if isForbidden || isTrailing {
+					out.Push(b'%')
+					out.Push(DISK_KEY_HEX_UPPER[(b >> 4) as I64])
+					out.Push(DISK_KEY_HEX_UPPER[(b & 0x0Fu8) as I64])
+				} else {
+					out.Push(b)
+				}
+				j += 1
+			}
+			if i < n {
+				out.Push(b'/')
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
 struct StoreIndex {
 	buckets: Map[String, BucketMeta]
 	objects: Map[String, Map[String, ObjectMeta]]
@@ -89,12 +130,20 @@ def ErasureStore {
 
 	/// Returns the on-disk path for shard `diskIdx` (`0..5`) of `(bucket, key)`.
 	pub fun ShardPath(self, diskIdx: I64, bucket: String, key: String) -> String {
-		path.Path.New(self.diskDirs[diskIdx]).Join(bucket).Join(key + ".shard").AsString()
+		path.Path
+			.New(self.diskDirs[diskIdx])
+			.Join(bucket)
+			.Join(EncodeDiskKeyPath(key) + ".shard")
+			.AsString()
 	}
 
 	/// Returns the on-disk metadata path on disk `diskIdx` (`0..5`) for `(bucket, key)`.
 	pub fun MetaPath(self, diskIdx: I64, bucket: String, key: String) -> String {
-		path.Path.New(self.diskDirs[diskIdx]).Join(bucket).Join(key + ".meta.json").AsString()
+		path.Path
+			.New(self.diskDirs[diskIdx])
+			.Join(bucket)
+			.Join(EncodeDiskKeyPath(key) + ".meta.json")
+			.AsString()
 	}
 
 	internal fun BucketDir(self, diskIdx: I64, bucket: String) -> String {

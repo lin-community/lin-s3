@@ -1,0 +1,356 @@
+//! Authenticated `/_console/*` management pages: Buckets & Objects, IAM Access Keys,
+//! and Self-Heal & Audit Log.
+
+import lin_s3.auth
+import lin_s3.core as s3_core
+import loom_ui
+import std.http
+import std.strings
+import std.time
+
+fun RenderBucketsPage(
+	srv: ConsoleContext,
+	sess: auth.ConsoleSession,
+	selectedBucket: String,
+	host: String,
+	notice: String,
+) -> http.Response {
+	let children: List[loom_ui.VNode] = [
+		RenderNav(sess),
+		loom_ui.El("h1", [], [loom_ui.Txt("Buckets & Objects")]),
+	]
+	if notice.Len() > 0 {
+		children.Push(loom_ui.Badge(notice, .Info))
+	}
+	// Create Bucket Form (CSRF protected)
+	children.Push(loom_ui.Div("console-card", [
+		loom_ui.El("h2", [], [loom_ui.Txt("Create Bucket")]),
+		loom_ui.El("form", [loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/buckets/create")], [
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "hidden"),
+				loom_ui.NewAttr("name", "csrf"),
+				loom_ui.NewAttr("value", sess.csrfToken),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "bucket"),
+				loom_ui.NewAttr("placeholder", "bucket-name"),
+				loom_ui.BoolAttr("required"),
+			]),
+			loom_ui.Button(loom_ui.DefaultButton("Create Bucket")),
+		]),
+	]))
+
+	let buckets = srv.store.ListBuckets()
+	let bRows = List[loom_ui.TableRow].WithCapacity(buckets.Len())
+	for b in buckets {
+		let vis = srv.iam.GetBucketVisibility(b.name).Name()
+		bRows.Push(loom_ui.TableRow{ id: b.name; cells: [b.name, vis, b.createdAtIso] })
+	}
+	children.Push(loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "buckets-table"
+		caption: "Buckets"
+		columns: [
+			loom_ui.TableColumn{
+				key: "name"
+				label: "Bucket"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "vis"
+				label: "Visibility"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "created"
+				label: "Created"
+				align: .Left
+				sortable: false
+			},
+		]
+		rows: bRows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 50
+		emptyText: "No buckets yet"
+	}))
+
+	let activeBucket = if selectedBucket.Len() > 0 {
+		selectedBucket
+	} else if buckets.Len() > 0 {
+		buckets[0].name
+	} else {
+		""
+	}
+
+	if activeBucket.Len() > 0 {
+		let now = time.SystemTime.Now().UnixSeconds()
+		let rootCreds = srv.iam.RootCredentials()
+		let objRows: List[loom_ui.TableRow] = []
+		if let .Ok(lr) = srv.store.ListObjectsV2(activeBucket, "", "", "", 100) {
+			for o in lr.contents {
+				let wormStatus = if o.retainUntilUnix > now {
+					o.lockMode + " until " + s3_core.FormatIso8601Utc(o.retainUntilUnix)
+				} else {
+					"none"
+				}
+				let dlPath = auth.PresignPathV4(
+					"GET",
+					"/" + activeBucket + "/" + o.key,
+					host,
+					rootCreds.0,
+					rootCreds.1,
+					srv.region,
+					now,
+					300,
+				)
+				objRows.Push(loom_ui.TableRow{
+					id: o.key
+					cells: [o.key, o.size.ToString() + " B", o.contentType, wormStatus, dlPath]
+				})
+			}
+		}
+		children.Push(loom_ui.DataTable(loom_ui.DataTableProps{
+			id: "objects-table"
+			caption: "Objects in " + activeBucket
+			columns: [
+				loom_ui.TableColumn{
+					key: "key"
+					label: "Key"
+					align: .Left
+					sortable: false
+				},
+				loom_ui.TableColumn{
+					key: "size"
+					label: "Size"
+					align: .Right
+					sortable: false
+				},
+				loom_ui.TableColumn{
+					key: "ct"
+					label: "Content-Type"
+					align: .Left
+					sortable: false
+				},
+				loom_ui.TableColumn{
+					key: "worm"
+					label: "WORM Lock"
+					align: .Left
+					sortable: false
+				},
+				loom_ui.TableColumn{
+					key: "dl"
+					label: "Presigned Download (5m)"
+					align: .Left
+					sortable: false
+				},
+			]
+			rows: objRows
+			sortCol: 0
+			sortDir: .Asc
+			page: 1
+			pageSize: 50
+			emptyText: "Bucket is empty"
+		}))
+	}
+
+	ConsoleHtmlResponse(200, "Buckets", loom_ui.Div("", children))
+}
+
+fun RenderIamPage(srv: ConsoleContext, sess: auth.ConsoleSession, notice: String) -> http.Response {
+	let children: List[loom_ui.VNode] = [
+		RenderNav(sess),
+		loom_ui.El("h1", [], [loom_ui.Txt("IAM Access Keys")]),
+	]
+	if notice.Len() > 0 {
+		children.Push(loom_ui.Badge(notice, .Info))
+	}
+	children.Push(loom_ui.Div("console-card", [
+		loom_ui.El("h2", [], [loom_ui.Txt("Create Scoped Access Key")]),
+		loom_ui.El("form", [loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/iam/create")], [
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "hidden"),
+				loom_ui.NewAttr("name", "csrf"),
+				loom_ui.NewAttr("value", sess.csrfToken),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "description"),
+				loom_ui.NewAttr("placeholder", "description"),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "role"),
+				loom_ui.NewAttr("value", "write"),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "buckets"),
+				loom_ui.NewAttr("value", "*"),
+			]),
+			loom_ui.Button(loom_ui.DefaultButton("Create Key")),
+		]),
+	]))
+
+	let keys = srv.iam.ListAccessKeys()
+	let rows = List[loom_ui.TableRow].WithCapacity(keys.Len())
+	for k in keys {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < k.allowedBuckets.Len() {
+			if i > 0 {
+				sb.Append(",")
+			}
+			sb.Append(k.allowedBuckets[i])
+			i += 1
+		}
+		rows.Push(loom_ui.TableRow{
+			id: k.accessKey
+			cells: [
+				k.accessKey,
+				k.role.Name(),
+				sb.Build(),
+				if k.enabled { "enabled" } else { "disabled" },
+				k.description,
+			]
+		})
+	}
+	children.Push(loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "iam-table"
+		caption: "Access Keys"
+		columns: [
+			loom_ui.TableColumn{
+				key: "ak"
+				label: "AccessKey"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "role"
+				label: "Role"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "scope"
+				label: "Buckets"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "state"
+				label: "Status"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "desc"
+				label: "Description"
+				align: .Left
+				sortable: false
+			},
+		]
+		rows: rows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 50
+		emptyText: "No keys"
+	}))
+	ConsoleHtmlResponse(200, "IAM", loom_ui.Div("", children))
+}
+
+fun RenderHealAuditPage(srv: ConsoleContext, sess: auth.ConsoleSession, notice: String) -> http.Response {
+	let children: List[loom_ui.VNode] = [
+		RenderNav(sess),
+		loom_ui.El("h1", [], [loom_ui.Txt("Self-Heal & Audit Log")]),
+	]
+	if notice.Len() > 0 {
+		children.Push(loom_ui.Badge(notice, .Success))
+	}
+	children.Push(loom_ui.Div("console-card", [
+		loom_ui.El("h2", [], [loom_ui.Txt("Trigger Bucket / Object Reed-Solomon Self-Heal")]),
+		loom_ui.El("form", [loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/heal/run")], [
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "hidden"),
+				loom_ui.NewAttr("name", "csrf"),
+				loom_ui.NewAttr("value", sess.csrfToken),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "bucket"),
+				loom_ui.NewAttr("placeholder", "bucket"),
+				loom_ui.BoolAttr("required"),
+			]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "key"),
+				loom_ui.NewAttr("placeholder", "optional object key"),
+			]),
+			loom_ui.Button(loom_ui.DefaultButton("Run Self-Heal")),
+		]),
+	]))
+
+	let auditEvents = srv.iam.RecentAuditEvents(50)
+	let rows = List[loom_ui.TableRow].WithCapacity(auditEvents.Len())
+	var idx: I64 = 0
+	for ev in auditEvents {
+		rows.Push(loom_ui.TableRow{
+			id: idx.ToString()
+			cells: [ev.timestampIso, ev.actor, ev.action, ev.resource, ev.outcome, ev.detail]
+		})
+		idx += 1
+	}
+	children.Push(loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "audit-table"
+		caption: "Recent Audit Events (WAL-Backed)"
+		columns: [
+			loom_ui.TableColumn{
+				key: "ts"
+				label: "Time"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "actor"
+				label: "Actor"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "action"
+				label: "Action"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "res"
+				label: "Resource"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "out"
+				label: "Outcome"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "det"
+				label: "Detail"
+				align: .Left
+				sortable: false
+			},
+		]
+		rows: rows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 50
+		emptyText: "No audit events yet"
+	}))
+	ConsoleHtmlResponse(200, "Heal & Audit", loom_ui.Div("", children))
+}

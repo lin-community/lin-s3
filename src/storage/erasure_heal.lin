@@ -1,0 +1,187 @@
+//! Zero-copy `SendFile` object staging with bit-rot verification, plus explicit
+//! `HealObject` and `HealBucket` Reed-Solomon self-healing for `ErasureStore`.
+
+import lin_s3.core as s3_core
+import std.fs
+import std.hash
+import std.path
+import storage
+
+def ErasureStore {
+	/// Deletes `(bucket, key)` across `d0..d5`, strictly enforcing WORM Object Lock (`403 AccessDenied`).
+	pub fun DeleteObject(self, bucket: String, key: String, nowUnix: I64) -> Unit ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		_ = try self.HeadBucket(bucket)
+
+		var oldEtag = ""
+		match self.HeadObject(bucket, key) {
+			.Ok(meta) => {
+				if meta.retainUntilUnix > nowUnix {
+					return .Err(s3_core.S3Error.AccessDenied("object is WORM-locked (" + meta.lockMode + ") until " +
+						s3_core.FormatIso8601Utc(meta.retainUntilUnix)))
+				}
+				oldEtag = meta.etag
+			}
+			.Err(e) => {
+				if e.code == "NoSuchKey" {
+					// S3 DeleteObject is idempotent for non-existent keys.
+					return .Ok(.())
+				}
+				return .Err(e)
+			}
+		}
+
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			_ = fs.Remove(self.ShardPath(d, bucket, key))
+			_ = fs.Remove(self.MetaPath(d, bucket, key))
+			d += 1
+		}
+		if oldEtag.Len() > 0 {
+			_ = fs.Remove(self.StagedObjectPath(bucket, key, oldEtag))
+		}
+		var guard = self.index.Write()
+		if let .Some(objMap) = guard.Get().objects.Get(bucket) {
+			_ = objMap.Delete(key)
+			guard.Get().objects.Set(bucket, objMap)
+		}
+		guard.Unlock()
+		.Ok(.())
+	}
+
+	/// Returns the content-addressed staging file path under `<dataDir>/.staged/` for `(bucket, key, etag)`.
+	pub fun StagedObjectPath(self, bucket: String, key: String, etag: String) -> String {
+		let tag = hash.Sha256Hex((bucket + "\0" + key + "\0" + etag).Bytes())
+		path.Path.New(self.dataDir).Join(".staged").Join(tag + ".obj").AsString()
+	}
+
+	internal fun AllShardsHealthy(self, bucket: String, key: String, meta: ObjectMeta) -> Bool {
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			let sp = self.ShardPath(s, bucket, key)
+			match fs.ReadBytes(sp) {
+				.Ok(raw) => {
+					if raw.Len() != meta.shardSize || !Sha256MatchesHex(raw.AsSlice(), meta.shardSha256[s]) {
+						return false
+					}
+				}
+				.Err(_) => return false
+			}
+			s += 1
+		}
+		true
+	}
+
+	/// Ensures an immutable, integrity-verified on-disk file exists for `(bucket, key)` so
+	/// `smart-http` can transmit full GET and `206` Range responses via kernel zero-copy
+	/// `SendFile` / `SendFileRange` without re-reading or duplicating full object buffers on the heap.
+	///
+	/// Always verifies erasure shard health and staged-file CRC32C before serving a cached staged
+	/// file so missing shards or 1-byte bit-rot on disk are immediately caught and auto-healed.
+	pub fun StageObjectFile(self, bucket: String, key: String, autoHeal: Bool) -> StagedObjectFile ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		_ = try self.HeadBucket(bucket)
+		let meta = try self.HeadObject(bucket, key)
+		let stagedPath = self.StagedObjectPath(bucket, key, meta.etag)
+		if let .Ok(st) = fs.Stat(stagedPath) {
+			if st.isFile && st.size == meta.size && self.AllShardsHealthy(bucket, key, meta) {
+				if let .Ok(stagedBytes) = fs.ReadBytes(stagedPath) {
+					if stagedBytes.Len() == meta.size && storage.Crc32c(stagedBytes.AsSlice()) == meta.crc32c {
+						return .Ok(StagedObjectFile{
+							path: stagedPath
+							meta: meta
+							reconstructed: false
+							healedShards: 0
+							cacheHit: true
+						})
+					}
+				}
+			}
+		}
+		let readRes = match self.GetObject(bucket, key, autoHeal) {
+			.Ok(r) => r
+			.Err(e) => {
+				// Fail closed: remove any stale staged copy if erasure quorum is lost.
+				_ = fs.Remove(stagedPath)
+				return .Err(e)
+			}
+		}
+		let finalPath = self.StagedObjectPath(bucket, key, readRes.meta.etag)
+		try AtomicWriteBytes(finalPath, readRes.data.AsSlice())
+		.Ok(StagedObjectFile{
+			path: finalPath
+			meta: readRes.meta
+			reconstructed: readRes.reconstructed
+			healedShards: readRes.healedShards
+			cacheHit: false
+		})
+	}
+
+	/// Explicitly checks and heals all 6 shards and metadata files of `(bucket, key)`.
+	pub fun HealObject(self, bucket: String, key: String) -> HealReport ! s3_core.S3Error {
+		var rep = HealReport{ scannedObjects: 1 }
+		match self.GetObject(bucket, key, true) {
+			.Ok(res) => {
+				// Also heal any missing or corrupt metadata files even when all 6 shards were intact.
+				let metaJson = EncodeObjectMetaJson(res.meta)
+				var s: I64 = 0
+				for s < RS_TOTAL_SHARDS {
+					let mp = self.MetaPath(s, bucket, key)
+					var metaOk = false
+					if let .Ok(raw) = fs.ReadText(mp) {
+						if let .Ok(parsed) = DecodeObjectMetaJson(raw) {
+							if parsed.etag == res.meta.etag && parsed.size == res.meta.size {
+								metaOk = true
+							}
+						}
+					}
+					if !metaOk {
+						_ = AtomicWriteText(mp, metaJson)
+					}
+					s += 1
+				}
+				if res.healedShards > 0 {
+					rep.healedObjects = 1
+					rep.healedShards = res.healedShards
+				} else {
+					rep.healthyObjects = 1
+				}
+				.Ok(rep)
+			}
+			.Err(e) => {
+				rep.unrecoverableObjects = 1
+				.Err(e)
+			}
+		}
+	}
+
+	/// Scans and heals every object in `bucket`, returning an aggregate `HealReport`.
+	pub fun HealBucket(self, bucket: String) -> HealReport ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
+		_ = try self.HeadBucket(bucket)
+		var guard = self.index.Read()
+		let keys: List[String] = match guard.Get().objects.Get(bucket) {
+			.Some(m) => s3_core.SortStringList(m.Keys())
+			.None => List[String].New()
+		}
+		guard.Unlock()
+
+		var total = HealReport{}
+		for k in keys {
+			total.scannedObjects += 1
+			match self.HealObject(bucket, k) {
+				.Ok(r) => {
+					total.healthyObjects += r.healthyObjects
+					total.healedObjects += r.healedObjects
+					total.healedShards += r.healedShards
+				}
+				.Err(_) => {
+					total.unrecoverableObjects += 1
+				}
+			}
+		}
+		.Ok(total)
+	}
+}

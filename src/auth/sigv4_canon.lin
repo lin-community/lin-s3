@@ -1,0 +1,355 @@
+//! Zero-alloc ASCII/hex helpers, case-insensitive header lookup, credential scope
+//! parsing, and streaming AWS SigV4 canonical request hashing.
+
+import lin_s3.core as s3_core
+import std.hash
+import std.strings
+
+const SIGV4_HEX_LOWER: Slice[U8] = b"0123456789abcdef"
+
+@NoGC
+fun ToLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
+}
+
+@NoGC
+fun IsAsciiWs(b: U8) -> Bool {
+	b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+@NoGC
+fun TrimBounds(bs: Slice[U8], start0: I64, end0: I64) -> struct(I64, I64) {
+	var s = start0
+	var e = end0
+	for s < e && IsAsciiWs(bs[s]) {
+		s += 1
+	}
+	for e > s && IsAsciiWs(bs[e - 1]) {
+		e -= 1
+	}
+	.(s, e)
+}
+
+@NoGC
+fun AsciiEqIgnoreCase(a: String, lowerB: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = lowerB.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ab.Len() {
+		if ToLowerByte(ab[i]) != bb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun AsciiEqIgnoreCaseSlice(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if ToLowerByte(a[i]) != ToLowerByte(b[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun HasAsciiUpper(bs: Slice[U8]) -> Bool {
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b >= b'A' && b <= b'Z' {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun WriteHexLower32(dst: Slice[U8], off: I64, arr: Array[U8, 32]) {
+	let src = arr.AsSlice()
+	var i: I64 = 0
+	for i < 32 {
+		let b = src[i]
+		dst[off + i * 2] = SIGV4_HEX_LOWER[(b >> 4) as I64]
+		dst[off + i * 2 + 1] = SIGV4_HEX_LOWER[(b & 0x0Fu8) as I64]
+		i += 1
+	}
+}
+
+/// Case-insensitive HTTP header lookup (O(1) fast path for lowercase keys, zero-alloc fallback).
+pub fun LookupHeaderCI(headers: Map[String, String], lowerName: String) -> ?String {
+	if let .Some(v) = headers.Get(lowerName) {
+		return .Some(v)
+	}
+	for k, v in headers {
+		if AsciiEqIgnoreCase(k, lowerName) {
+			return .Some(v)
+		}
+	}
+	.None
+}
+
+fun LookupHeaderCISlice(headers: Map[String, String], nameSrc: String, start: I64, end: I64) -> ?String {
+	let targetSlice = nameSrc.Bytes()[start..end]
+	if !HasAsciiUpper(targetSlice) {
+		if let .Some(v) = headers.Get(nameSrc.Slice(start, end)) {
+			return .Some(v)
+		}
+	}
+	for k, v in headers {
+		if AsciiEqIgnoreCaseSlice(k.Bytes(), targetSlice) {
+			return .Some(v)
+		}
+	}
+	.None
+}
+
+fun CheckRequiredSignedHeaders(signedHdrsStr: String, requireAmzDate: Bool) -> Bool {
+	let bs = signedHdrsStr.Bytes()
+	let n = bs.Len()
+	var hasHost = false
+	var hasAmzDate = false
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || bs[i] == b';' {
+			let .(hs, he) = TrimBounds(bs, start, i)
+			let seg = bs[hs..he]
+			if AsciiEqIgnoreCaseSlice(seg, b"host") {
+				hasHost = true
+			} else if requireAmzDate && AsciiEqIgnoreCaseSlice(seg, b"x-amz-date") {
+				hasAmzDate = true
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	if requireAmzDate {
+		hasHost && hasAmzDate
+	} else {
+		hasHost
+	}
+}
+
+fun ParseCredentialScope(credStr: String) -> ?struct(String, String, String) {
+	let bs = credStr.Bytes()
+	let n = bs.Len()
+	var s1: I64 = -1
+	var s2: I64 = -1
+	var s3: I64 = -1
+	var s4: I64 = -1
+	var slashes: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b'/' {
+			slashes += 1
+			if slashes == 1 {
+				s1 = i
+			} else if slashes == 2 {
+				s2 = i
+			} else if slashes == 3 {
+				s3 = i
+			} else if slashes == 4 {
+				s4 = i
+			} else {
+				return .None
+			}
+		}
+		i += 1
+	}
+	if slashes != 4 {
+		return .None
+	}
+	let svc = bs[s3 + 1..s4]
+	if svc.Len() != 2 || svc[0] != b's' || svc[1] != b'3' {
+		return .None
+	}
+	if credStr.Slice(s4 + 1, n) != "aws4_request" {
+		return .None
+	}
+	.Some(.(credStr.Slice(0, s1), credStr.Slice(s1 + 1, s2), credStr.Slice(s2 + 1, s3)))
+}
+
+fun HashLowerSlice(var hasher: hash.Sha256Hasher, bs: Slice[U8]) {
+	if !HasAsciiUpper(bs) {
+		hasher.Update(bs)
+		return
+	}
+	var buf: Array[U8, 64] = Array.Zero()
+	var off: I64 = 0
+	for off < bs.Len() {
+		let rem = bs.Len() - off
+		let take = if rem > 64 { 64 } else { rem }
+		var j: I64 = 0
+		for j < take {
+			buf[j] = ToLowerByte(bs[off + j])
+			j += 1
+		}
+		hasher.Update(buf.AsSlice()[0..take])
+		off += take
+	}
+}
+
+fun HashNormalizedHeaderVal(var hasher: hash.Sha256Hasher, v: String) {
+	let bs = v.Bytes()
+	let .(ts, te) = TrimBounds(bs, 0, bs.Len())
+	var clean = true
+	var prevSpace = false
+	var i = ts
+	for i < te {
+		let b = bs[i]
+		if b == b'\t' || (b == b' ' && prevSpace) {
+			clean = false
+			break
+		}
+		prevSpace = b == b' '
+		i += 1
+	}
+	if clean {
+		hasher.Update(bs[ts..te])
+		return
+	}
+	var buf: Array[U8, 64] = Array.Zero()
+	var n: I64 = 0
+	prevSpace = false
+	i = ts
+	for i < te {
+		let b = bs[i]
+		if b == b' ' || b == b'\t' {
+			if !prevSpace {
+				buf[n] = b' '
+				n += 1
+				prevSpace = true
+			}
+		} else {
+			buf[n] = b
+			n += 1
+			prevSpace = false
+		}
+		if n == 64 {
+			hasher.Update(buf.AsSlice())
+			n = 0
+		}
+		i += 1
+	}
+	if n > 0 {
+		hasher.Update(buf.AsSlice()[0..n])
+	}
+}
+
+/// Streams the AWS SigV4 Canonical Request directly into SHA-256 without heap-allocating
+/// intermediate canonical header strings, signed-header lists, or duplicate-check maps.
+fun HashCanonicalRequestFromSignedStr(
+	method: String,
+	rawPath: String,
+	queryPairs: List[struct(String, String)],
+	excludeQueryKey: String,
+	headers: Map[String, String],
+	signedHdrsStr: String,
+	payloadHashBytes: Slice[U8],
+) -> Array[U8, 32] ! s3_core.S3Error {
+	let decodedPath = PercentDecode(rawPath, false)
+	let canonUri = if decodedPath.Len() == 0 {
+		"/"
+	} else {
+		SigV4UriEncode(decodedPath, false)
+	}
+	let canonQuery = CanonicalQueryString(queryPairs, excludeQueryKey)
+
+	var hasher = hash.Sha256Hasher.New()
+	hasher.Update(method.Bytes())
+	hasher.Update(b"\n")
+	hasher.Update(canonUri.Bytes())
+	hasher.Update(b"\n")
+	hasher.Update(canonQuery.Bytes())
+	hasher.Update(b"\n")
+
+	let sb = signedHdrsStr.Bytes()
+	let sn = sb.Len()
+	var spanStarts: Array[I64, 32] = Array.Zero()
+	var spanEnds: Array[I64, 32] = Array.Zero()
+	var spanCount: I64 = 0
+	var overflowSpans: ?List[struct(I64, I64)] = .None
+
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= sn {
+		if i == sn || sb[i] == b';' {
+			let .(hs, he) = TrimBounds(sb, segStart, i)
+			if hs >= he {
+				return .Err(s3_core.S3Error.SignatureMismatch("empty signed header name"))
+			}
+			let hSlice = sb[hs..he]
+			var p: I64 = 0
+			let stackCheck = if spanCount < 32 { spanCount } else { 32 }
+			for p < stackCheck {
+				if AsciiEqIgnoreCaseSlice(sb[spanStarts[p]..spanEnds[p]], hSlice) {
+					return .Err(s3_core.S3Error.SignatureMismatch("duplicate signed header: " + signedHdrsStr.Slice(hs, he).ToAsciiLower()))
+				}
+				p += 1
+			}
+			if let .Some(ov) = overflowSpans {
+				for sp in ov {
+					if AsciiEqIgnoreCaseSlice(sb[sp.0..sp.1], hSlice) {
+						return .Err(s3_core.S3Error.SignatureMismatch("duplicate signed header: " + signedHdrsStr.Slice(hs, he).ToAsciiLower()))
+					}
+				}
+			}
+			if spanCount < 32 {
+				spanStarts[spanCount] = hs
+				spanEnds[spanCount] = he
+			} else {
+				match overflowSpans {
+					.Some(ov) => ov.Push(.(hs, he))
+					.None => {
+						let ov: List[struct(I64, I64)] = [.(hs, he)]
+						overflowSpans = .Some(ov)
+					}
+				}
+			}
+			spanCount += 1
+
+			let hVal = match LookupHeaderCISlice(headers, signedHdrsStr, hs, he) {
+				.Some(v) => v
+				.None => return .Err(s3_core.S3Error.SignatureMismatch("missing signed header: " + signedHdrsStr.Slice(hs, he).ToAsciiLower()))
+			}
+			HashLowerSlice(var hasher, hSlice)
+			hasher.Update(b":")
+			HashNormalizedHeaderVal(var hasher, hVal)
+			hasher.Update(b"\n")
+			segStart = i + 1
+		}
+		i += 1
+	}
+
+	hasher.Update(b"\n")
+	var k: I64 = 0
+	let stackCount = if spanCount < 32 { spanCount } else { 32 }
+	for k < stackCount {
+		if k > 0 {
+			hasher.Update(b";")
+		}
+		HashLowerSlice(var hasher, sb[spanStarts[k]..spanEnds[k]])
+		k += 1
+	}
+	if let .Some(ov) = overflowSpans {
+		for sp in ov {
+			hasher.Update(b";")
+			HashLowerSlice(var hasher, sb[sp.0..sp.1])
+		}
+	}
+	hasher.Update(b"\n")
+	hasher.Update(payloadHashBytes)
+	.Ok(hasher.Finish())
+}

@@ -1,0 +1,412 @@
+//! Strict anti-smuggling HTTP/1.1 request parser and wire serializer for native
+//! TLS 1.3 and GM/T 0024-2014 TLCP 1.1 S3 socket listeners.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_s3.core as s3_core
+import std.http
+import std.strings
+
+/// Maximum HTTP/1.1 request-line length accepted on TLS/TLCP sockets.
+pub const TLS_MAX_REQUEST_LINE_BYTES: I64 = 8192
+
+/// Maximum HTTP/1.1 header count accepted on TLS/TLCP sockets.
+pub const TLS_MAX_HEADERS: I64 = 64
+
+/// Maximum single HTTP/1.1 header line length accepted on TLS/TLCP sockets.
+pub const TLS_MAX_HEADER_LINE_BYTES: I64 = 8192
+
+/// Maximum sequential Keep-Alive requests served per TLS/TLCP connection.
+pub const TLS_MAX_KEEPALIVE_REQUESTS: I64 = 1000
+
+/// Parsed HTTP/1.1 request paired with Keep-Alive flag and consumed framing byte count.
+pub struct ParsedTlsHttp1 {
+	pub request: http.Request
+	pub keepAlive: Bool
+	pub consumedBytes: I64
+}
+
+@NoGC
+fun ContainsCtlOrCrLf(s: Slice[U8]) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s[i]
+		if b == 0u8 || b == b'\r' || b == b'\n' || (b < 0x20u8 && b != b'\t') || b == 0x7Fu8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun IsHttpTokenByte(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+		b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'#' || b == b'$' || b == b'%' ||
+		b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^' || b == b'`' || b == b'|' ||
+		b == b'~'
+}
+
+@NoGC
+fun AsciiEqLower(a: String, lowerB: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = lowerB.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ab.Len() {
+		var c = ab[i]
+		if c >= b'A' && c <= b'Z' {
+			c += 32u8
+		}
+		if c != bb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun FindCrlfFrom(raw: Slice[U8], start: I64) -> I64 {
+	let n = raw.Len()
+	if start < 0 || n - start < 2 {
+		return -1
+	}
+	var i = start
+	let limit = n - 1
+	for i < limit {
+		if raw[i] == b'\r' && raw[i + 1] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun FindHeaderEnd(raw: Slice[U8]) -> I64 {
+	let n = raw.Len()
+	if n < 4 {
+		return -1
+	}
+	var i: I64 = 0
+	let limit = n - 3
+	for i < limit {
+		if raw[i] == b'\r' && raw[i + 1] == b'\n' && raw[i + 2] == b'\r' && raw[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun ParseStrictDecimalI64(s: String) -> ?I64 {
+	let n = s.Len()
+	if n == 0 || n > 15 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun ParseStrictHexI64(s: String) -> ?I64 {
+	let n = s.Len()
+	if n == 0 || n > 12 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		let d: I64 = if b >= b'0' && b <= b'9' {
+			(b - b'0') as I64
+		} else if b >= b'a' && b <= b'f' {
+			10 + (b - b'a') as I64
+		} else if b >= b'A' && b <= b'F' {
+			10 + (b - b'A') as I64
+		} else {
+			return .None
+		}
+		acc = (acc << 4) | d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Strict anti-smuggling HTTP/1.1 request parser for TLS/TLCP sockets.
+/// Rejects CTL/CRLF injection, obs-fold headers, duplicate `Host` or `Content-Length`,
+/// combined `Transfer-Encoding` + `Content-Length`, malformed chunked encoding, and
+/// bodies exceeding `maxBodyBytes`.
+pub fun ParseS3Http1Request(raw: Slice[U8], maxBodyBytes: I64) -> ?ParsedTlsHttp1 ! s3_core.S3Error {
+	let hdrEnd = FindHeaderEnd(raw)
+	if hdrEnd < 0 {
+		if raw.Len() > TLS_MAX_REQUEST_LINE_BYTES + TLS_MAX_HEADERS * TLS_MAX_HEADER_LINE_BYTES {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "HTTP header block exceeds limit"))
+		}
+		return .Ok(.None)
+	}
+	let firstCrlf = FindCrlfFrom(raw, 0)
+	if firstCrlf < 0 || firstCrlf > TLS_MAX_REQUEST_LINE_BYTES {
+		return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "malformed or oversized HTTP request line"))
+	}
+	let reqLine = String.FromBytes(raw[0..firstCrlf])
+	if ContainsCtlOrCrLf(reqLine.Bytes()) {
+		return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "control character in HTTP request line"))
+	}
+	let sp1 = reqLine.IndexOf(" ") ?? -1
+	if sp1 <= 0 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "malformed HTTP request line"))
+	}
+	let rest1 = reqLine.Slice(sp1 + 1, reqLine.Len())
+	let sp2Rel = rest1.IndexOf(" ") ?? -1
+	if sp2Rel <= 0 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "malformed HTTP request line"))
+	}
+	let method = reqLine.Slice(0, sp1)
+	let target = rest1.Slice(0, sp2Rel)
+	let version = rest1.Slice(sp2Rel + 1, rest1.Len())
+	if version != "HTTP/1.1" && version != "HTTP/1.0" {
+		return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "unsupported HTTP version"))
+	}
+	var mi: I64 = 0
+	for mi < method.Len() {
+		if !IsHttpTokenByte(method.ByteAt(mi)) {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "invalid HTTP method token"))
+		}
+		mi += 1
+	}
+	if target.Len() == 0 || target.Contains(" ") || target.Contains("\t") {
+		return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "invalid HTTP request target"))
+	}
+
+	let headers: Map[String, String] = [:]
+	var hasHost = false
+	var hasContentLength = false
+	var contentLength: I64 = 0
+	var isChunked = false
+	var headerCount: I64 = 0
+	var keepAlive = version == "HTTP/1.1"
+
+	var pos = firstCrlf + 2
+	for pos < hdrEnd {
+		let lineEnd = FindCrlfFrom(raw, pos)
+		if lineEnd < 0 || lineEnd > hdrEnd {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "malformed HTTP header line"))
+		}
+		let lineLen = lineEnd - pos
+		if lineLen > TLS_MAX_HEADER_LINE_BYTES {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "HTTP header line exceeds limit"))
+		}
+		headerCount += 1
+		if headerCount > TLS_MAX_HEADERS {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "too many HTTP headers"))
+		}
+		let lineSlice = raw[pos..lineEnd]
+		if lineLen == 0 || lineSlice[0] == b' ' || lineSlice[0] == b'\t' {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "obs-fold HTTP header rejected"))
+		}
+		if ContainsCtlOrCrLf(lineSlice) {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "control character in HTTP header"))
+		}
+		let line = String.FromBytes(lineSlice)
+		let colon = line.IndexOf(":") ?? -1
+		if colon <= 0 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "missing colon in HTTP header"))
+		}
+		let nameRaw = line.Slice(0, colon)
+		var ni: I64 = 0
+		for ni < nameRaw.Len() {
+			if !IsHttpTokenByte(nameRaw.ByteAt(ni)) {
+				return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "invalid HTTP header name"))
+			}
+			ni += 1
+		}
+		let lowerName = nameRaw.ToAsciiLower()
+		let val = line.Slice(colon + 1, line.Len()).Trim()
+
+		if lowerName == "host" {
+			if hasHost {
+				return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "duplicate Host header rejected"))
+			}
+			hasHost = true
+		} else if lowerName == "content-length" {
+			if hasContentLength || isChunked {
+				return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "conflicting Content-Length / Transfer-Encoding rejected"))
+			}
+			let parsedCl = ParseStrictDecimalI64(val) ?? -1
+			if parsedCl < 0 {
+				return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "invalid Content-Length"))
+			}
+			if parsedCl > maxBodyBytes {
+				return .Err(s3_core.S3Error.New(413, "EntityTooLarge", "request body exceeds maxObjectBytes"))
+			}
+			hasContentLength = true
+			contentLength = parsedCl
+		} else if lowerName == "transfer-encoding" {
+			if hasContentLength || isChunked {
+				return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "conflicting Transfer-Encoding / Content-Length rejected"))
+			}
+			if !AsciiEqLower(val, "chunked") {
+				return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "unsupported Transfer-Encoding"))
+			}
+			isChunked = true
+		} else if lowerName == "connection" {
+			let lv = val.ToAsciiLower()
+			if lv.Contains("close") {
+				keepAlive = false
+			} else if lv.Contains("keep-alive") {
+				keepAlive = true
+			}
+		}
+
+		if let .Some(prev) = headers.Get(lowerName) {
+			headers.Set(lowerName, prev + ", " + val)
+		} else {
+			headers.Set(lowerName, val)
+		}
+		pos = lineEnd + 2
+	}
+
+	let bodyStart = hdrEnd + 4
+	if !isChunked {
+		if raw.Len() - bodyStart < contentLength {
+			return .Ok(.None)
+		}
+		let body = if contentLength > 0 {
+			String.FromBytes(raw[bodyStart..bodyStart + contentLength])
+		} else {
+			""
+		}
+		return .Ok(.Some(ParsedTlsHttp1{
+			request: http.Request{
+				method: method
+				path: target
+				headers: headers
+				body: body
+			}
+			keepAlive: keepAlive
+			consumedBytes: bodyStart + contentLength
+		}))
+	}
+
+	// Decode RFC 9112 chunked transfer encoding strictly within `maxBodyBytes`.
+	let decoded = List[U8].WithCapacity(256)
+	var cp = bodyStart
+	var chunks: I64 = 0
+	for {
+		chunks += 1
+		if chunks > 65536 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "too many chunked segments"))
+		}
+		let szEnd = FindCrlfFrom(raw, cp)
+		if szEnd < 0 {
+			return .Ok(.None)
+		}
+		let szLine = String.FromBytes(raw[cp..szEnd])
+		let semi = szLine.IndexOf(";") ?? -1
+		let szHex = (if semi >= 0 {
+			szLine.Slice(0, semi)
+		} else {
+			szLine
+		}).Trim()
+		let chunkLen = ParseStrictHexI64(szHex) ?? -1
+		if chunkLen < 0 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "invalid chunk size"))
+		}
+		if chunkLen > maxBodyBytes - decoded.Len() {
+			return .Err(s3_core.S3Error.New(413, "EntityTooLarge", "chunked body exceeds maxObjectBytes"))
+		}
+		cp = szEnd + 2
+		if chunkLen == 0 {
+			// Skip optional trailers up to terminating CRLF.
+			for {
+				let trEnd = FindCrlfFrom(raw, cp)
+				if trEnd < 0 {
+					return .Ok(.None)
+				}
+				if trEnd == cp {
+					return .Ok(.Some(ParsedTlsHttp1{
+						request: http.Request{
+							method: method
+							path: target
+							headers: headers
+							body: String.FromBytes(decoded.AsSlice())
+						}
+						keepAlive: keepAlive
+						consumedBytes: trEnd + 2
+					}))
+				}
+				cp = trEnd + 2
+			}
+		}
+		if raw.Len() - cp < chunkLen + 2 {
+			return .Ok(.None)
+		}
+		decoded.AppendSlice(raw[cp..cp + chunkLen])
+		cp += chunkLen
+		if raw[cp] != b'\r' || raw[cp + 1] != b'\n' {
+			return .Err(s3_core.S3Error.BadRequest("InvalidRequest", "missing CRLF after chunk payload"))
+		}
+		cp += 2
+	}
+	.Ok(.None)
+}
+
+/// Serializes an `http.Response` into HTTP/1.1 wire bytes, stripping CRLF/forbidden framing headers.
+pub fun SerializeS3Http1ResponseInto(dst: List[U8], resp: http.Response, keepAlive: Bool, headOnly: Bool) {
+	let sb = StringBuilder.WithCapacity(256)
+	sb.Append("HTTP/1.1 ")
+	sb.Append(resp.status.ToString())
+	sb.Append(" ")
+	sb.Append(if resp.statusText.Len() > 0 {
+		resp.statusText
+	} else {
+		s3_core.ReasonText(resp.status)
+	})
+	sb.Append("\r\n")
+
+	var preservedContentLen = ""
+	for k, v in resp.headers {
+		if AsciiEqLower(k, "transfer-encoding") || AsciiEqLower(k, "connection") {
+			continue
+		}
+		if AsciiEqLower(k, "content-length") {
+			if headOnly {
+				preservedContentLen = v
+			}
+			continue
+		}
+		if ContainsCtlOrCrLf(k.Bytes()) || ContainsCtlOrCrLf(v.Bytes()) {
+			continue
+		}
+		sb.Append(k)
+		sb.Append(": ")
+		sb.Append(v)
+		sb.Append("\r\n")
+	}
+
+	let clStr = if headOnly && preservedContentLen.Len() > 0 {
+		preservedContentLen
+	} else {
+		resp.body.Len().ToString()
+	}
+	sb.Append("Content-Length: ")
+	sb.Append(clStr)
+	sb.Append("\r\nConnection: ")
+	sb.Append(if keepAlive { "keep-alive" } else { "close" })
+	sb.Append("\r\n\r\n")
+	dst.AppendSlice(sb.Build().Bytes())
+	if !headOnly && resp.body.Len() > 0 {
+		dst.AppendSlice(resp.body.Bytes())
+	}
+}

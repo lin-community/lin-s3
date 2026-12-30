@@ -1,0 +1,320 @@
+//! HTML document shell (CSP nonce, zero-CDN dual-theme CSS), navigation bar,
+//! login form, and Storage Overview dashboard for `/_console/*`.
+
+import lin_s3.auth
+import lin_s3.core as s3_core
+import loom_ui
+import std.http
+import std.strings
+
+const CONSOLE_EXTRA_CSS: String = "\nbody{margin:0;padding:24px;font-family:system-ui,-apple-system,sans-serif;}" +
+	".console-wrap{max-width:1160px;margin:0 auto;}.console-nav{display:flex;gap:12px;margin-bottom:20px;align-items:center;flex-wrap:wrap;}" +
+	".console-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:20px;}" +
+	".console-card{padding:16px;border:1px solid #cbd5e1;border-radius:10px;margin-bottom:16px;}" +
+	".s3-icon-bar{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0 18px 0;align-items:center;}" +
+	".s3-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid #cbd5e1;font-size:0.82rem;font-weight:500;}" +
+	".s3-viz-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:18px 0;}" +
+	".s3-viz-card{padding:14px;border:1px solid #cbd5e1;border-radius:10px;background:#ffffff;}" +
+	".s3-viz-head{display:flex;align-items:center;gap:8px;margin-bottom:10px;font-weight:600;font-size:0.95rem;}" +
+	".s3-chart-frame{width:100%;min-height:220px;overflow:hidden;border-radius:8px;}"
+
+fun ConsoleHtmlResponse(status: I64, title: String, bodyNode: loom_ui.VNode) -> http.Response {
+	ConsoleHtmlResponseWithVisuals(status, title, bodyNode, "")
+}
+
+fun ConsoleHtmlResponseWithVisuals(
+	status: I64,
+	title: String,
+	bodyNode: loom_ui.VNode,
+	visualHtml: String,
+) -> http.Response {
+	let nonce = match auth.RandomHex(16) {
+		.Ok(n) => n
+		.Err(_) => {
+			let errHdrs: Map[String, String] = [:]
+			errHdrs.Set("Content-Type", "text/plain; charset=utf-8")
+			errHdrs.Set("Cache-Control", "no-store")
+			return http.Response{
+				status: 500
+				statusText: "Internal Server Error"
+				headers: errHdrs
+				body: "CSPRNG unavailable"
+			}
+		}
+	}
+	let dualCss = loom_ui.GenerateDualThemeCss()
+	let baseCss = loom_ui.GenerateBaseStylesCss()
+	let cssSb = StringBuilder.WithCapacity(dualCss.Len() + baseCss.Len() + CONSOLE_EXTRA_CSS.Len() + 4)
+	cssSb.Append(dualCss)
+	cssSb.AppendByte(b'\n')
+	cssSb.Append(baseCss)
+	cssSb.Append(CONSOLE_EXTRA_CSS)
+	let themeCss = cssSb.Build()
+
+	let headHtml = loom_ui.Render(loom_ui.El("head", [], [
+		loom_ui.VoidEl("meta", [loom_ui.NewAttr("charset", "utf-8")]),
+		loom_ui.VoidEl("meta", [
+			loom_ui.NewAttr("name", "viewport"),
+			loom_ui.NewAttr("content", "width=device-width,initial-scale=1"),
+		]),
+		loom_ui.El("title", [], [loom_ui.Txt(title + " — lin-s3 Console")]),
+		loom_ui.El("style", [loom_ui.NewAttr("nonce", nonce)], [loom_ui.Txt(themeCss)]),
+	]))
+	let renderedBody = loom_ui.Render(bodyNode)
+
+	let sb = StringBuilder.WithCapacity(headHtml.Len() + renderedBody.Len() + visualHtml.Len() + 128)
+	sb.Append(#"<!DOCTYPE html><html lang="en">"#)
+	sb.Append(headHtml)
+	sb.Append(#"<body><div class="console-wrap">"#)
+	sb.Append(renderedBody)
+	if visualHtml.Len() > 0 {
+		sb.Append(visualHtml)
+	}
+	sb.Append("</div></body></html>")
+	let html = sb.Build()
+
+	let cspSb = StringBuilder.WithCapacity(220)
+	cspSb.Append("default-src 'none'; style-src 'self' 'nonce-")
+	cspSb.Append(nonce)
+	cspSb.Append("'; script-src 'nonce-")
+	cspSb.Append(nonce)
+	cspSb.Append("'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Content-Type", "text/html; charset=utf-8")
+	hdrs.Set("Content-Security-Policy", cspSb.Build())
+	hdrs.Set("X-Content-Type-Options", "nosniff")
+	hdrs.Set("X-Frame-Options", "DENY")
+	hdrs.Set("Referrer-Policy", "no-referrer")
+	hdrs.Set("Cache-Control", "no-store")
+	http.Response{
+		status: status
+		statusText: s3_core.ReasonText(status)
+		headers: hdrs
+		body: html
+	}
+}
+
+fun ConsoleRedirect(location: String) -> http.Response {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Location", location)
+	hdrs.Set("Cache-Control", "no-store")
+	http.Response{
+		status: 302
+		statusText: "Found"
+		headers: hdrs
+		body: ""
+	}
+}
+
+fun RenderNav(sess: auth.ConsoleSession) -> loom_ui.VNode {
+	let logoutForm = loom_ui.El(
+		"form",
+		[loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/logout")],
+		[
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "hidden"),
+				loom_ui.NewAttr("name", "csrf"),
+				loom_ui.NewAttr("value", sess.csrfToken),
+			]),
+			loom_ui.Button(loom_ui.DefaultButton("Logout (" + sess.username + ")")),
+		],
+	)
+	loom_ui.Div("console-nav", [
+		loom_ui.Link("/_console", "lui-link", "Overview"),
+		loom_ui.Link("/_console/buckets", "lui-link", "Buckets & Objects"),
+		loom_ui.Link("/_console/iam", "lui-link", "IAM Keys"),
+		loom_ui.Link("/_console/heal", "lui-link", "Self-Heal & Audit"),
+		logoutForm,
+	])
+}
+
+fun RenderLoginPage(totpEnabled: Bool, errorMsg: String) -> http.Response {
+	let children: List[loom_ui.VNode] = [
+		loom_ui.El("h1", [], [loom_ui.Txt("lin-s3 Admin Console")]),
+	]
+	if errorMsg.Len() > 0 {
+		children.Push(loom_ui.Badge(errorMsg, .Danger))
+	}
+	let fields: List[loom_ui.VNode] = [
+		loom_ui.Div("", [
+			loom_ui.El("label", [], [loom_ui.Txt("Root User")]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "text"),
+				loom_ui.NewAttr("name", "username"),
+				loom_ui.BoolAttr("required"),
+			]),
+		]),
+		loom_ui.Div("", [
+			loom_ui.El("label", [], [loom_ui.Txt("Password")]),
+			loom_ui.VoidEl("input", [
+				loom_ui.NewAttr("type", "password"),
+				loom_ui.NewAttr("name", "password"),
+				loom_ui.BoolAttr("required"),
+			]),
+		]),
+	]
+	if totpEnabled {
+		fields.Push(loom_ui.Div("", [
+			loom_ui.El("label", [], [loom_ui.Txt("TOTP 2FA Code")]),
+			loom_ui.VoidEl("input", [loom_ui.NewAttr("type", "text"), loom_ui.NewAttr("name", "totp")]),
+		]))
+	}
+	fields.Push(loom_ui.Button(loom_ui.DefaultButton("Sign In")))
+	children.Push(loom_ui.El("form", [loom_ui.NewAttr("method", "POST"), loom_ui.NewAttr("action", "/_console/login")], fields))
+	ConsoleHtmlResponse(if errorMsg.Len() > 0 { 401 } else { 200 }, "Login", loom_ui.Div("console-card", children))
+}
+
+fun RenderOverviewPage(srv: ConsoleContext, sess: auth.ConsoleSession) -> http.Response {
+	let summary = srv.store.StorageSummary()
+	let disks = srv.store.DiskHealth()
+	var healthy: I64 = 0
+	let diskRows = List[loom_ui.TableRow].WithCapacity(disks.Len())
+	for d in disks {
+		if d.online {
+			healthy += 1
+		}
+		diskRows.Push(loom_ui.TableRow{
+			id: d.diskId
+			cells: [d.diskId, d.path, if d.online { "ONLINE" } else { "OFFLINE" }]
+		})
+	}
+	let cards = loom_ui.Div("console-grid", [
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Buckets"
+			value: summary.0.ToString()
+			unit: ""
+			delta: ""
+			trend: .Flat
+			statusLabel: "Active"
+			statusTone: .Info
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Objects"
+			value: summary.1.ToString()
+			unit: ""
+			delta: ""
+			trend: .Flat
+			statusLabel: "RS 4+2"
+			statusTone: .Success
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Logical Bytes"
+			value: summary.2.ToString()
+			unit: "B"
+			delta: ""
+			trend: .Flat
+			statusLabel: "SHA-256"
+			statusTone: .Info
+		}),
+		loom_ui.MetricCard(loom_ui.MetricCardProps{
+			label: "Erasure Disks"
+			value: healthy.ToString() + "/6"
+			unit: ""
+			delta: ""
+			trend: .Flat
+			statusLabel: if healthy == 6 {
+				"Healthy"
+			} else if healthy >= 4 {
+				"Degraded"
+			} else {
+				"Critical"
+			}
+			statusTone: if healthy == 6 {
+				.Success
+			} else if healthy >= 4 {
+				.Warning
+			} else {
+				.Danger
+			}
+		}),
+	])
+	let diskTable = loom_ui.DataTable(loom_ui.DataTableProps{
+		id: "disk-health"
+		caption: "Reed-Solomon k=4, m=2 Erasure Disks (d0..d5)"
+		columns: [
+			loom_ui.TableColumn{
+				key: "disk"
+				label: "Disk"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "path"
+				label: "Path"
+				align: .Left
+				sortable: false
+			},
+			loom_ui.TableColumn{
+				key: "status"
+				label: "Status"
+				align: .Left
+				sortable: false
+			},
+		]
+		rows: diskRows
+		sortCol: 0
+		sortDir: .Asc
+		page: 1
+		pageSize: 10
+		emptyText: "No disks configured"
+	})
+	let accent = "#0EA5E9"
+	let brandSvg = RenderConsoleBrandSvg(accent)
+	let driveSvg = RenderConsoleIconSvg("hard-drive", 16, accent)
+	let shieldSvg = RenderConsoleIconSvg("shield-check", 16, "#10B981")
+	let activitySvg = RenderConsoleIconSvg("activity", 16, "#6366F1")
+	let lockSvg = RenderConsoleIconSvg("lock", 16, "#06B6D4")
+	let layersSvg = RenderConsoleIconSvg("layers", 16, accent)
+
+	let diskChartSvg = RenderDiskHealthChartSvg(disks)
+	let erasureChartSvg = RenderErasureResilienceChartSvg(disks, summary.0, summary.1)
+	let throughputChartSvg = RenderThroughputChartSvg(srv.telemetry, summary.2)
+
+	let vsb = StringBuilder.WithCapacity(diskChartSvg.Len() + erasureChartSvg.Len() + throughputChartSvg.Len() + 1024)
+	vsb.Append(#"<section aria-label="Inline Vector Telemetry">"#)
+	vsb.Append(#"<div class="s3-icon-bar">"#)
+	vsb.Append(brandSvg)
+	vsb.Append(#"<span class="s3-pill">"#)
+	vsb.Append(driveSvg)
+	vsb.Append("RS(4+2) Erasure Coding</span>")
+	vsb.Append(#"<span class="s3-pill">"#)
+	vsb.Append(activitySvg)
+	vsb.Append("smart-http L7 Ingress</span>")
+	vsb.Append(#"<span class="s3-pill">"#)
+	vsb.Append(shieldSvg)
+	vsb.Append("TLS 1.3 + SM2 TLCP</span>")
+	vsb.Append(#"<span class="s3-pill">"#)
+	vsb.Append(lockSvg)
+	vsb.Append("WORM &amp; Encrypted IAM WAL</span>")
+	vsb.Append("</div>")
+	vsb.Append(#"<div class="s3-viz-grid">"#)
+	vsb.Append(#"<article class="s3-viz-card"><div class="s3-viz-head">"#)
+	vsb.Append(driveSvg)
+	vsb.Append(#"<span>Disk Health &amp; RS(4+2) Shards</span></div><div class="s3-chart-frame">"#)
+	vsb.Append(diskChartSvg)
+	vsb.Append("</div></article>")
+	vsb.Append(#"<article class="s3-viz-card"><div class="s3-viz-head">"#)
+	vsb.Append(layersSvg)
+	vsb.Append(#"<span>Erasure Fault Budget &amp; Inventory</span></div><div class="s3-chart-frame">"#)
+	vsb.Append(erasureChartSvg)
+	vsb.Append("</div></article>")
+	vsb.Append(#"<article class="s3-viz-card"><div class="s3-viz-head">"#)
+	vsb.Append(activitySvg)
+	vsb.Append(#"<span>S3 Throughput &amp; Self-Heal</span></div><div class="s3-chart-frame">"#)
+	vsb.Append(throughputChartSvg)
+	vsb.Append("</div></article>")
+	vsb.Append("</div></section>")
+
+	ConsoleHtmlResponseWithVisuals(
+		200,
+		"Overview",
+		loom_ui.Div("", [
+			RenderNav(sess),
+			loom_ui.El("h1", [], [loom_ui.Txt("lin-s3 Storage Overview")]),
+			cards,
+			diskTable,
+		]),
+		vsb.Build(),
+	)
+}

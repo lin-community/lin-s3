@@ -1,0 +1,551 @@
+//! Loopback E2E tests for `smart-http` S3 ingress:
+//! - Concurrent keep-alive S3 CRUD under `--race`
+//! - PutObject / GetObject / HeadObject / bounded streaming + chunked Multipart Upload
+//! - RS(4+2) physical bit-rot + missing shard auto-healing over live loopback
+//! - RFC 9112 smuggling defense, 413 bounded body enforcement, and `RequestCtxPool` SigV4 zeroization
+
+@file:When(BuildTarget.IS_TEST)
+
+import lin_s3.auth
+import lin_s3.storage
+import smart_http
+import std.fs
+import std.hash
+import std.net
+import std.strings
+import std.testing
+import std.time
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun LoopbackWriteAllTcp(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! String {
+	var off: I64 = 0
+	for off < data.Len() {
+		match tcp.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err("zero tcp write")
+				}
+				off += n
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(.())
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun LoopbackFindHdrEnd(buf: Slice[U8]) -> I64 {
+	if buf.Len() < 4 {
+		return -1
+	}
+	var i: I64 = 0
+	let lim = buf.Len() - 3
+	for i < lim {
+		if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun LoopbackParseRespContentLength(headStr: String) -> I64 {
+	let lines = auth.SplitByChar(headStr, b'\n')
+	for rawLine in lines {
+		let line = rawLine.Trim()
+		let lower = line.ToAsciiLower()
+		if lower.StartsWith("content-length:") {
+			let val = line.Slice(15, line.Len()).Trim()
+			return ParseFixedDigits(val, 0, val.Len()) ?? 0
+		}
+	}
+	0
+}
+
+/// Reads exactly one HTTP/1.1 response from a persistent keep-alive TCP socket, preserving
+/// any unread trailing bytes in `buf` for subsequent keep-alive responses.
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun LoopbackReadOneHttpRespTcp(var tcp: net.TcpStream, buf: List[U8], isHead: Bool) -> String ! String {
+	tcp.SetReadTimeout(time.Duration.FromMillis(5000))
+	for {
+		let hdrEnd = LoopbackFindHdrEnd(buf.AsSlice())
+		if hdrEnd >= 0 {
+			let headStr = String.FromBytes(buf.AsSlice()[0..hdrEnd])
+			let bodyLen = if isHead || headStr.StartsWith("HTTP/1.1 204") || headStr.StartsWith("HTTP/1.1 304") {
+				0
+			} else {
+				LoopbackParseRespContentLength(headStr)
+			}
+			let totalLen = hdrEnd + 4 + bodyLen
+			if buf.Len() >= totalLen {
+				let respStr = String.FromBytes(buf.AsSlice()[0..totalLen])
+				let rem = buf.Len() - totalLen
+				if rem <= 0 {
+					buf.Clear()
+				} else {
+					let next = List[U8].WithCapacity(rem)
+					next.AppendSlice(buf.AsSlice()[totalLen..buf.Len()])
+					buf.Clear()
+					buf.AppendSlice(next.AsSlice())
+				}
+				return .Ok(respStr)
+			}
+		}
+		match tcp.Read(buf, 8192) {
+			.Ok(n) => {
+				if n == 0 {
+					if buf.Len() > 0 {
+						let out = String.FromBytes(buf.AsSlice())
+						buf.Clear()
+						return .Ok(out)
+					}
+					return .Err("unexpected EOF reading HTTP response")
+				}
+			}
+			.Err(e) => return .Err("tcp read failed: " + e.message)
+		}
+	}
+	.Err("unreachable")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun LoopbackExtractEtag(resp: String) -> String {
+	let lines = auth.SplitByChar(resp, b'\n')
+	for raw in lines {
+		let l = raw.Trim()
+		if l.ToAsciiLower().StartsWith("etag:") {
+			return l.Slice(5, l.Len()).Trim()
+		}
+	}
+	""
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun LoopbackBuildSignedReq(
+	method: String,
+	rawPath: String,
+	rawQuery: String,
+	host: String,
+	body: String,
+	ak: String,
+	sk: String,
+	nowUnix: I64,
+	keepAlive: Bool,
+) -> String {
+	let target = if rawQuery.Len() > 0 {
+		rawPath + "?" + rawQuery
+	} else {
+		rawPath
+	}
+	let hdrs = SignRequestV4(method, rawPath, rawQuery, host, body.Bytes(), ak, sk, "us-east-1", nowUnix)
+	let sb = StringBuilder.New()
+	sb.Append(method + " " + target + " HTTP/1.1\r\n")
+	for k, v in hdrs {
+		sb.Append(k + ": " + v + "\r\n")
+	}
+	if body.Len() > 0 || method == "PUT" || method == "POST" {
+		sb.Append("Content-Length: " + body.Len().ToString() + "\r\n")
+	}
+	if !keepAlive {
+		sb.Append("Connection: close\r\n")
+	}
+	sb.Append("\r\n")
+	sb.Append(body)
+	sb.Build()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun LoopbackBuildSignedChunkedReq(
+	method: String,
+	rawPath: String,
+	rawQuery: String,
+	host: String,
+	chunks: List[String],
+	ak: String,
+	sk: String,
+	nowUnix: I64,
+) -> String {
+	let full = StringBuilder.New()
+	for c in chunks {
+		full.Append(c)
+	}
+	let fullBody = full.Build()
+	let target = if rawQuery.Len() > 0 {
+		rawPath + "?" + rawQuery
+	} else {
+		rawPath
+	}
+	let hdrs = SignRequestV4(method, rawPath, rawQuery, host, fullBody.Bytes(), ak, sk, "us-east-1", nowUnix)
+	let sb = StringBuilder.New()
+	sb.Append(method + " " + target + " HTTP/1.1\r\n")
+	for k, v in hdrs {
+		sb.Append(k + ": " + v + "\r\n")
+	}
+	sb.Append("Transfer-Encoding: chunked\r\n\r\n")
+	for c in chunks {
+		let hexBuf = List[U8].WithCapacity(8)
+		smart_http.AppendHexI64(hexBuf, c.Len())
+		sb.Append(String.FromBytes(hexBuf.AsSlice()))
+		sb.Append("\r\n")
+		sb.Append(c)
+		sb.Append("\r\n")
+	}
+	sb.Append("0\r\n\r\n")
+	sb.Build()
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestSmartHttpConcurrentKeepAliveS3LoopbackRace(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let s3 = match S3Server.New(FastDevConfig(dir)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("S3Server.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		s3.Close()
+	}
+	t.Assert(s3.store.CreateBucket("race-bkt").IsOk())
+
+	let srv = match SmartS3Server.BindHttp(s3, "127.0.0.1:0", S3IngressConfig.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("SmartS3Server.BindHttp failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(srv.Start().IsOk())
+	defer {
+		srv.Shutdown()
+	}
+
+	let port = srv.Port()
+	let host = "127.0.0.1:" + port.ToString()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	let workers: I64 = 4
+	let doneCh = Channel[Bool].New(workers)
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		_ = spawn {
+			let addr = match net.SocketAddr.Parse(host) {
+				.Some(a) => a
+				.None => {
+					_ = doneCh.TrySend(false)
+					return
+				}
+			}
+			var cli = match net.TcpStream.Connect(addr) {
+				.Ok(c) => c
+				.Err(_) => {
+					_ = doneCh.TrySend(false)
+					return
+				}
+			}
+			let rx = List[U8].WithCapacity(2048)
+			var ok = true
+			var k: I64 = 0
+			for k < 2 {
+				let keyPath = "/race-bkt/w" + wid.ToString() + "-k" + k.ToString() + ".txt"
+				let payload = "worker-" + wid.ToString() + "-iter-" + k.ToString()
+				let putReq = LoopbackBuildSignedReq("PUT", keyPath, "", host, payload, ak, sk, now, true)
+				match LoopbackWriteAllTcp(var cli, putReq.Bytes()) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				match LoopbackReadOneHttpRespTcp(var cli, rx, false) {
+					.Ok(resp) => {
+						if !resp.StartsWith("HTTP/1.1 200") || !resp.Contains("Connection: keep-alive") {
+							ok = false
+							break
+						}
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				let getReq = LoopbackBuildSignedReq("GET", keyPath, "", host, "", ak, sk, now, true)
+				match LoopbackWriteAllTcp(var cli, getReq.Bytes()) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				match LoopbackReadOneHttpRespTcp(var cli, rx, false) {
+					.Ok(resp) => {
+						if !resp.StartsWith("HTTP/1.1 200") || !resp.Contains(payload) {
+							ok = false
+							break
+						}
+					}
+					.Err(_) => {
+						ok = false
+						break
+					}
+				}
+				k += 1
+			}
+			cli.Close()
+			_ = doneCh.TrySend(ok)
+		}
+		w += 1
+	}
+
+	var done: I64 = 0
+	for done < workers {
+		match doneCh.RecvTimeoutMs(10000) {
+			.Ok(ok) => t.Assert(ok, "concurrent smart-http S3 worker failed")
+			_ => t.Fail("concurrent smart-http S3 worker timed out")
+		}
+		done += 1
+	}
+	let st = srv.Stats()
+	t.Assert(st.poolReused >= 1, "RequestCtxPool must reuse contexts")
+	t.Assert(st.totalZeroizedBytes > 0, "RequestCtxPool must zeroize SigV4 Authorization headers")
+}
+
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+@Test
+fun TestSmartHttpS3CrudMultipartSelfHealSmugglingAndSigV4Zeroize(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let s3 = match S3Server.New(FastDevConfig(dir)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("S3Server.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		s3.Close()
+	}
+
+	let cfg = S3IngressConfig.Default()
+	t.Equal(cfg.maxKeepAliveRequests, 0)
+	let httpCfg = BuildS3HttpServerConfig(cfg)
+	t.Equal(httpCfg.maxKeepAliveRequests, 0)
+
+	let srv = match SmartS3Server.BindHttp(s3, "127.0.0.1:0", cfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("SmartS3Server.BindHttp failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(srv.Start().IsOk())
+	defer {
+		srv.Shutdown()
+	}
+
+	let host = "127.0.0.1:" + srv.Port().ToString()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	// 1. Persistent keep-alive connection: CreateBucket -> PutObject -> HeadObject -> GetObject
+	let addr = t.AssertSome(net.SocketAddr.Parse(host))
+	var cli = t.AssertOk(net.TcpStream.Connect(addr))
+	let rx = List[U8].WithCapacity(4096)
+
+	_ = t.AssertOk(LoopbackWriteAllTcp(var cli, LoopbackBuildSignedReq("PUT", "/smart-bkt", "", host, "", ak, sk, now, true).Bytes()))
+	let rBucket = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rBucket.StartsWith("HTTP/1.1 200"))
+	t.Assert(rBucket.Contains("Connection: keep-alive"))
+
+	let payload = "smart-http-v03-erasure-payload-0123456789abcdef"
+	let origSha = hash.Sha256Hex(payload.Bytes())
+	_ = t.AssertOk(LoopbackWriteAllTcp(
+		var cli,
+		LoopbackBuildSignedReq("PUT", "/smart-bkt/doc.txt", "", host, payload, ak, sk, now, true).Bytes(),
+	))
+	let rPut = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rPut.StartsWith("HTTP/1.1 200"))
+	t.Assert(rPut.Contains("Connection: keep-alive"))
+
+	// HEAD must preserve exact object Content-Length with empty body!
+	_ = t.AssertOk(LoopbackWriteAllTcp(
+		var cli,
+		LoopbackBuildSignedReq("HEAD", "/smart-bkt/doc.txt", "", host, "", ak, sk, now, true).Bytes(),
+	))
+	let rHead = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, true))
+	t.Assert(rHead.StartsWith("HTTP/1.1 200"))
+	t.Assert(rHead.Contains("Content-Length: " + payload.Len().ToString()))
+
+	// 2. Physical RS(4+2) fault injection: delete d0 + bit-flip d1, then GET over smart-http loopback -> auto-heals!
+	let p0 = s3.store.ShardPath(0, "smart-bkt", "doc.txt")
+	let p1 = s3.store.ShardPath(1, "smart-bkt", "doc.txt")
+	let metaBefore = t.AssertOk(s3.store.HeadObject("smart-bkt", "doc.txt"))
+	_ = fs.Remove(p0)
+	let d1Raw = t.AssertOk(fs.ReadBytes(p1))
+	d1Raw[0] = d1Raw[0] ^ 0xFFu8
+	_ = fs.WriteBytes(p1, d1Raw.AsSlice())
+
+	_ = t.AssertOk(LoopbackWriteAllTcp(
+		var cli,
+		LoopbackBuildSignedReq("GET", "/smart-bkt/doc.txt", "", host, "", ak, sk, now, true).Bytes(),
+	))
+	let rGet = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rGet.StartsWith("HTTP/1.1 200"))
+	t.Assert(rGet.Contains(payload))
+
+	// Both d0 and d1 must be physically healed back to exact SHA-256!
+	let d0Healed = t.AssertOk(fs.ReadBytes(p0))
+	let d1Healed = t.AssertOk(fs.ReadBytes(p1))
+	t.Equal(hash.Sha256Hex(d0Healed.AsSlice()), metaBefore.shardSha256[0])
+	t.Equal(hash.Sha256Hex(d1Healed.AsSlice()), metaBefore.shardSha256[1])
+	t.Equal(hash.Sha256Hex(payload.Bytes()), origSha)
+
+	// 3. SigV4 Authorization zeroization / zero-leak on the SAME keep-alive connection:
+	//    unauthenticated GET immediately following signed request MUST return 403 AccessDenied!
+	let unauthReq = "GET /smart-bkt/doc.txt HTTP/1.1\r\nHost: " + host + "\r\n\r\n"
+	_ = t.AssertOk(LoopbackWriteAllTcp(var cli, unauthReq.Bytes()))
+	let rUnauth = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rUnauth.StartsWith("HTTP/1.1 403"))
+	t.Assert(rUnauth.Contains("AccessDenied"))
+
+	// 4. Bounded streaming 3-part Multipart Upload over smart-http (including chunked part 2!)
+	_ = t.AssertOk(LoopbackWriteAllTcp(
+		var cli,
+		LoopbackBuildSignedReq("POST", "/smart-bkt/stream.bin", "uploads=", host, "", ak, sk, now, true).Bytes(),
+	))
+	let rInit = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rInit.StartsWith("HTTP/1.1 200"))
+	let uStart = storage.FindSubstringIndex(rInit, "<UploadId>") + 10
+	let uEnd = storage.FindSubstringIndex(rInit, "</UploadId>")
+	let uploadId = rInit.Slice(uStart, uEnd)
+
+	_ = t.AssertOk(LoopbackWriteAllTcp(var cli, LoopbackBuildSignedReq(
+		"PUT",
+		"/smart-bkt/stream.bin",
+		"partNumber=1&uploadId=" + uploadId,
+		host,
+		"CHUNK-ONE|",
+		ak,
+		sk,
+		now,
+		true,
+	).Bytes()))
+	let rP1 = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rP1.StartsWith("HTTP/1.1 200"))
+
+	let chunkedP2 = LoopbackBuildSignedChunkedReq(
+		"PUT",
+		"/smart-bkt/stream.bin",
+		"partNumber=2&uploadId=" + uploadId,
+		host,
+		["CHUNK-", "TWO-A|", "TWO-B|"],
+		ak,
+		sk,
+		now,
+	)
+	_ = t.AssertOk(LoopbackWriteAllTcp(var cli, chunkedP2.Bytes()))
+	let rP2 = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rP2.StartsWith("HTTP/1.1 200"))
+
+	_ = t.AssertOk(LoopbackWriteAllTcp(var cli, LoopbackBuildSignedReq(
+		"PUT",
+		"/smart-bkt/stream.bin",
+		"partNumber=3&uploadId=" + uploadId,
+		host,
+		"CHUNK-THREE",
+		ak,
+		sk,
+		now,
+		true,
+	).Bytes()))
+	let rP3 = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rP3.StartsWith("HTTP/1.1 200"))
+
+	let e1 = LoopbackExtractEtag(rP1)
+	let e2 = LoopbackExtractEtag(rP2)
+	let e3 = LoopbackExtractEtag(rP3)
+	t.Assert(e1.Len() > 0 && e2.Len() > 0 && e3.Len() > 0)
+
+	let compXml = "<CompleteMultipartUpload>" + "<Part><PartNumber>1</PartNumber><ETag>" + e1 +
+		"</ETag></Part>" + "<Part><PartNumber>2</PartNumber><ETag>" + e2 + "</ETag></Part>" +
+		"<Part><PartNumber>3</PartNumber><ETag>" + e3 + "</ETag></Part>" +
+		"</CompleteMultipartUpload>"
+	_ = t.AssertOk(LoopbackWriteAllTcp(
+		var cli,
+		LoopbackBuildSignedReq(
+			"POST",
+			"/smart-bkt/stream.bin",
+			"uploadId=" + uploadId,
+			host,
+			compXml,
+			ak,
+			sk,
+			now,
+			true,
+		).Bytes(),
+	))
+	let rComp = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rComp.StartsWith("HTTP/1.1 200"))
+
+	_ = t.AssertOk(LoopbackWriteAllTcp(
+		var cli,
+		LoopbackBuildSignedReq("GET", "/smart-bkt/stream.bin", "", host, "", ak, sk, now, false).Bytes(),
+	))
+	let rGetMulti = t.AssertOk(LoopbackReadOneHttpRespTcp(var cli, rx, false))
+	t.Assert(rGetMulti.StartsWith("HTTP/1.1 200"))
+	t.Assert(rGetMulti.Contains("CHUNK-ONE|CHUNK-TWO-A|TWO-B|CHUNK-THREE"))
+	cli.Close()
+
+	let stats = srv.Stats()
+	t.Assert(stats.poolReused >= 1)
+	t.Assert(stats.totalZeroizedBytes > 0)
+	t.Assert(stats.streamedChunks >= 3)
+	t.Assert(stats.streamedBytes > 0)
+
+	// 5. Live RFC 9112 smuggling defense: CL + TE and duplicate Host rejected with 400 + Connection: close!
+	var smCli1 = t.AssertOk(net.TcpStream.Connect(addr))
+	let smRx1 = List[U8].WithCapacity(1024)
+	_ = t.AssertOk(LoopbackWriteAllTcp(
+		var smCli1,
+		b"POST /smart-bkt/x HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+	))
+	let rSm1 = t.AssertOk(LoopbackReadOneHttpRespTcp(var smCli1, smRx1, false))
+	t.Assert(rSm1.StartsWith("HTTP/1.1 400"))
+	t.Assert(rSm1.Contains("Connection: close"))
+	smCli1.Close()
+
+	var smCli2 = t.AssertOk(net.TcpStream.Connect(addr))
+	let smRx2 = List[U8].WithCapacity(1024)
+	_ = t.AssertOk(LoopbackWriteAllTcp(var smCli2, b"GET /healthz HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"))
+	let rSm2 = t.AssertOk(LoopbackReadOneHttpRespTcp(var smCli2, smRx2, false))
+	t.Assert(rSm2.StartsWith("HTTP/1.1 400"))
+	t.Assert(rSm2.Contains("Connection: close"))
+	smCli2.Close()
+
+	// 6. Bounded streaming body limit (413 Payload Too Large / EntityTooLarge)
+	var tightCfg = S3IngressConfig.Default()
+	tightCfg.maxBodyBytes = 64
+	tightCfg.maxBufferedBodyBytes = 64
+	let tightSrv = t.AssertOk(SmartS3Server.BindHttp(s3, "127.0.0.1:0", tightCfg))
+	t.Assert(tightSrv.Start().IsOk())
+	defer {
+		tightSrv.Shutdown()
+	}
+	let tightHost = "127.0.0.1:" + tightSrv.Port().ToString()
+	let tightAddr = t.AssertSome(net.SocketAddr.Parse(tightHost))
+	var bigCli = t.AssertOk(net.TcpStream.Connect(tightAddr))
+	let bigRx = List[U8].WithCapacity(1024)
+	_ = t.AssertOk(LoopbackWriteAllTcp(
+		var bigCli,
+		("PUT /smart-bkt/too-big HTTP/1.1\r\nHost: " + tightHost + "\r\nContent-Length: 256\r\n\r\n").Bytes(),
+	))
+	let rBig = t.AssertOk(LoopbackReadOneHttpRespTcp(var bigCli, bigRx, false))
+	t.Assert(rBig.StartsWith("HTTP/1.1 413"))
+	bigCli.Close()
+}

@@ -1,0 +1,255 @@
+//! Fail-closed TLS 1.3 (+mTLS) and GM/T 0024-2014 SM2 dual-certificate TLCP 1.1
+//! certificate loaders and zero-downtime hot-swap snapshot manager.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import lin_s3.core as s3_core
+import std.fs
+import std.sync
+import tlcp
+import tls
+
+struct TlsManagerState {
+	epoch: I64
+	activeTls13: ?tls.TlsServerConfig
+	activeTlcp: ?tlcp.TlcpServerConfig
+}
+
+/// Thread-safe certificate snapshot manager for zero-downtime TLS 1.3 (+mTLS)
+/// and GM/T 0024 dual-certificate TLCP 1.1 hot-swap.
+pub struct S3TlsManager {
+	internal state: sync.RwLock[TlsManagerState]
+}
+
+def S3TlsManager {
+	pub fun New() -> S3TlsManager {
+		S3TlsManager{
+			state: sync.RwLock[TlsManagerState].New(TlsManagerState{ epoch: 0; activeTls13: .None; activeTlcp: .None })
+		}
+	}
+
+	/// Validates and atomically installs a TLS 1.3 server config from PEM strings.
+	pub fun InstallTls13Pem(
+		self,
+		certPem: String,
+		keyPem: String,
+		requireClientAuth: Bool,
+		clientRootCaPem: String,
+		alpnProtocols: List[String],
+	) -> Unit ! s3_core.S3Error {
+		if certPem.Len() == 0 || keyPem.Len() == 0 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "TLS 1.3 certPem and keyPem must both be configured"))
+		}
+		var srvCfg = match tls.TlsServerConfig.FromEd25519Pem(certPem, keyPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "invalid TLS 1.3 PEM credentials: " + e))
+		}
+		srvCfg.requireClientAuth = requireClientAuth
+		srvCfg.clientRootCaPem = clientRootCaPem
+		if alpnProtocols.Len() > 0 {
+			srvCfg.alpnProtocols = alpnProtocols
+		} else {
+			srvCfg.alpnProtocols = ["http/1.1"]
+		}
+		self.InstallTls13Config(srvCfg)
+	}
+
+	/// Validates and atomically installs/hot-swaps a `tls.TlsServerConfig`.
+	pub fun InstallTls13Config(self, srvCfg: tls.TlsServerConfig) -> Unit ! s3_core.S3Error {
+		if srvCfg.certChainDer.Len() == 0 || srvCfg.ed25519Seed.Len() != 32 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "TLS 1.3 config missing cert chain or 32-byte Ed25519 seed"))
+		}
+		match tls.ParseX509Der(srvCfg.certChainDer[0]) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "invalid TLS 1.3 leaf X.509 DER: " + e))
+		}
+		if srvCfg.requireClientAuth {
+			if srvCfg.clientRootCaPem.Len() == 0 {
+				return .Err(s3_core.S3Error.BadRequest(
+					"InvalidConfig",
+					"TLS 1.3 requireClientAuth requires non-empty clientRootCaPem",
+				))
+			}
+			let cas = match tls.ParseX509PemBundle(srvCfg.clientRootCaPem) {
+				.Ok(cs) => cs
+				.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "invalid clientRootCaPem: " + e))
+			}
+			if cas.Len() == 0 {
+				return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "clientRootCaPem contains no certificates"))
+			}
+		}
+		var g = self.state.Write()
+		g.Get().epoch += 1
+		g.Get().activeTls13 = .Some(srvCfg)
+		g.Unlock()
+		.Ok(.())
+	}
+
+	/// Returns the active TLS 1.3 server config snapshot for new connections.
+	pub fun ActiveTls13Config(self) -> ?tls.TlsServerConfig {
+		var g = self.state.Read()
+		let c = g.Get().activeTls13
+		g.Unlock()
+		c
+	}
+
+	/// Validates and atomically installs/hot-swaps a GM/T 0024 dual-certificate `tlcp.TlcpServerConfig`.
+	/// Strictly enforces X.509 DER parsing and dual-certificate KeyUsage separation
+	/// (`digitalSignature` on signing cert; `keyEncipherment`/`dataEncipherment` on encryption cert).
+	pub fun InstallTlcpConfig(self, srvCfg: tlcp.TlcpServerConfig) -> Unit ! s3_core.S3Error {
+		if srvCfg.signCertDer.Len() == 0 || srvCfg.signKey.Len() != 32 ||
+				srvCfg.encCertDer.Len() == 0 || srvCfg.encKey.Len() != 32 {
+			return .Err(s3_core.S3Error.BadRequest(
+				"InvalidConfig",
+				"TLCP dual-cert config requires non-empty signing/encryption certs and 32-byte SM2 private keys",
+			))
+		}
+		if srvCfg.requireClientAuth && srvCfg.clientCas.Len() == 0 {
+			return .Err(s3_core.S3Error.BadRequest(
+				"InvalidConfig",
+				"TLCP requireClientAuth requires at least one client CA certificate",
+			))
+		}
+		let dualChain: List[List[U8]] = [srvCfg.signCertDer, srvCfg.encCertDer]
+		let emptyCas: List[List[U8]] = []
+		match tlcp.VerifyDualCertChainAt(dualChain, emptyCas, "", 0, true, tlcp.TlcpLimits.Default()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "invalid TLCP dual-certificate bundle: " + e.ToString()))
+		}
+		var g = self.state.Write()
+		g.Get().epoch += 1
+		g.Get().activeTlcp = .Some(srvCfg)
+		g.Unlock()
+		.Ok(.())
+	}
+
+	/// Returns the active TLCP 1.1 server config snapshot for new connections.
+	pub fun ActiveTlcpConfig(self) -> ?tlcp.TlcpServerConfig {
+		var g = self.state.Read()
+		let c = g.Get().activeTlcp
+		g.Unlock()
+		c
+	}
+
+	/// Returns the monotonically advancing configuration epoch.
+	pub fun Epoch(self) -> I64 {
+		var g = self.state.Read()
+		let ep = g.Get().epoch
+		g.Unlock()
+		ep
+	}
+}
+
+fun ReadCertDerOrPemFile(filePath: String) -> List[U8] ! s3_core.S3Error {
+	let raw = match fs.ReadBytes(filePath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "cannot read certificate file " + filePath + ": " + e.ToString()))
+	}
+	if raw.Len() == 0 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "certificate file is empty: " + filePath))
+	}
+	let asText = String.FromBytes(raw.AsSlice())
+	if asText.Contains("-----BEGIN ") {
+		let blocks = match tls.DecodePemBlocks(asText) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "invalid PEM in " + filePath + ": " + e))
+		}
+		for b in blocks {
+			if b.label == "CERTIFICATE" && b.der.Len() > 0 {
+				return .Ok(b.der)
+			}
+		}
+		return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "no CERTIFICATE block found in " + filePath))
+	}
+	.Ok(raw)
+}
+
+/// Loads and validates a TLS 1.3 (+ optional mTLS) server config from filesystem paths.
+pub fun LoadTls13ConfigFromFiles(
+	certPath: String,
+	keyPath: String,
+	clientCaPath: String,
+	requireClientAuth: Bool,
+) -> tls.TlsServerConfig ! s3_core.S3Error {
+	if certPath.Len() == 0 || keyPath.Len() == 0 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "both --tls-cert and --tls-key must be specified"))
+	}
+	let certPem = match fs.ReadBytes(certPath) {
+		.Ok(b) => String.FromBytes(b.AsSlice())
+		.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "cannot read --tls-cert: " + e.ToString()))
+	}
+	let keyPem = match fs.ReadBytes(keyPath) {
+		.Ok(b) => String.FromBytes(b.AsSlice())
+		.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "cannot read --tls-key: " + e.ToString()))
+	}
+	var clientCaPem = ""
+	if clientCaPath.Len() > 0 {
+		clientCaPem = match fs.ReadBytes(clientCaPath) {
+			.Ok(b) => String.FromBytes(b.AsSlice())
+			.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "cannot read --tls-client-ca: " + e.ToString()))
+		}
+	}
+	let effRequire = requireClientAuth || clientCaPath.Len() > 0
+	if effRequire && clientCaPem.Len() == 0 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "mTLS requires --tls-client-ca"))
+	}
+	let tmpMgr = S3TlsManager.New()
+	try tmpMgr.InstallTls13Pem(certPem, keyPem, effRequire, clientCaPem, ["http/1.1"])
+	match tmpMgr.ActiveTls13Config() {
+		.Some(c) => .Ok(c)
+		.None => .Err(s3_core.S3Error.Internal("TLS config load failed"))
+	}
+}
+
+/// Loads and validates a GM/T 0024 dual-certificate TLCP 1.1 server config from filesystem paths.
+/// Keys must be 32 raw SM2 private key scalar bytes; certificates may be DER or PEM.
+pub fun LoadTlcpConfigFromFiles(
+	signCertPath: String,
+	signKeyPath: String,
+	encCertPath: String,
+	encKeyPath: String,
+	clientCaPath: String,
+	requireClientAuth: Bool,
+) -> tlcp.TlcpServerConfig ! s3_core.S3Error {
+	if signCertPath.Len() == 0 || signKeyPath.Len() == 0 || encCertPath.Len() == 0 || encKeyPath.Len() == 0 {
+		return .Err(s3_core.S3Error.BadRequest(
+			"InvalidConfig",
+			"TLCP requires --tlcp-sign-cert, --tlcp-sign-key, --tlcp-enc-cert, and --tlcp-enc-key",
+		))
+	}
+	let signCertDer = try ReadCertDerOrPemFile(signCertPath)
+	let encCertDer = try ReadCertDerOrPemFile(encCertPath)
+	let signKey = match fs.ReadBytes(signKeyPath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "cannot read --tlcp-sign-key: " + e.ToString()))
+	}
+	let encKey = match fs.ReadBytes(encKeyPath) {
+		.Ok(b) => b
+		.Err(e) => return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "cannot read --tlcp-enc-key: " + e.ToString()))
+	}
+	if signKey.Len() != 32 || encKey.Len() != 32 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "TLCP SM2 private keys must be 32 raw bytes"))
+	}
+	let clientCas: List[List[U8]] = []
+	if clientCaPath.Len() > 0 {
+		clientCas.Push(try ReadCertDerOrPemFile(clientCaPath))
+	}
+	let effRequire = requireClientAuth || clientCaPath.Len() > 0
+	if effRequire && clientCas.Len() == 0 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidConfig", "TLCP mTLS requires --tlcp-client-ca"))
+	}
+	let cfg = tlcp.TlcpServerConfig{
+		signCertDer: signCertDer
+		signKey: signKey
+		encCertDer: encCertDer
+		encKey: encKey
+		requireClientAuth: effRequire
+		clientCas: clientCas
+	}
+	let tmpMgr = S3TlsManager.New()
+	try tmpMgr.InstallTlcpConfig(cfg)
+	match tmpMgr.ActiveTlcpConfig() {
+		.Some(c) => .Ok(c)
+		.None => .Err(s3_core.S3Error.Internal("TLCP config load failed"))
+	}
+}

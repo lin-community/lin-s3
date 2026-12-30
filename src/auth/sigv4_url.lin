@@ -1,0 +1,307 @@
+//! AWS SigV4 UTC date formatting/parsing, URI encoding/decoding, query string
+//! parsing/canonicalization, and header value normalization.
+
+import lin_s3.core as s3_core
+import std.strings
+
+/// Maximum allowed clock skew between client `X-Amz-Date` and server UTC clock (15 minutes).
+pub const SIGV4_MAX_SKEW_SEC: I64 = 900
+
+/// Maximum allowed Presigned URL expiration window (7 days = 604800 seconds).
+pub const SIGV4_MAX_PRESIGN_EXPIRES_SEC: I64 = 604800
+
+/// Verified SigV4 authentication identity extracted from an HTTP request.
+pub struct SigV4AuthResult {
+	pub accessKey: String
+	pub region: String
+	pub isPresigned: Bool
+	pub requestTimeUnix: I64
+}
+
+// --- UTC Calendar / ISO-8601 / AmzDate Conversion (Howard Hinnant Civil Algorithm) ---
+
+/// Formats a Unix UTC timestamp as AWS SigV4 `"YYYYMMDDTHHMMSSZ"`.
+pub fun FormatAmzDate(unixSec: I64) -> String {
+	let sec = if unixSec < 0 { 0 } else { unixSec }
+	let days = sec / 86400
+	let rem = sec % 86400
+	let hour = rem / 3600
+	let min = rem % 3600 / 60
+	let s = rem % 60
+	let ymd = s3_core.CivilFromUnixDays(days)
+	let sb = StringBuilder.WithCapacity(16)
+	sb.Append(s3_core.PadFour(ymd.0))
+	sb.Append(s3_core.PadTwo(ymd.1))
+	sb.Append(s3_core.PadTwo(ymd.2))
+	sb.AppendByte(b'T')
+	sb.Append(s3_core.PadTwo(hour))
+	sb.Append(s3_core.PadTwo(min))
+	sb.Append(s3_core.PadTwo(s))
+	sb.AppendByte(b'Z')
+	sb.Build()
+}
+
+/// Parses `"YYYYMMDDTHHMMSSZ"` into Unix UTC seconds.
+pub fun ParseAmzDate(amzDate: String) -> I64 ! s3_core.S3Error {
+	if amzDate.Len() != 16 || amzDate.ByteAt(8) != b'T' || amzDate.ByteAt(15) != b'Z' {
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "malformed X-Amz-Date"))
+	}
+	let year = s3_core.ParseFixedDigits(amzDate, 0, 4) ?? -1
+	let month = s3_core.ParseFixedDigits(amzDate, 4, 2) ?? -1
+	let day = s3_core.ParseFixedDigits(amzDate, 6, 2) ?? -1
+	let hour = s3_core.ParseFixedDigits(amzDate, 9, 2) ?? -1
+	let min = s3_core.ParseFixedDigits(amzDate, 11, 2) ?? -1
+	let sec = s3_core.ParseFixedDigits(amzDate, 13, 2) ?? -1
+	if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 ||
+			hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "out-of-range X-Amz-Date"))
+	}
+	let days = s3_core.UnixDaysFromCivil(year, month, day)
+	.Ok(days * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+/// Parses RFC 3339 / ISO-8601 `"YYYY-MM-DDTHH:MM:SSZ"` into Unix UTC seconds (for Object Lock RetainUntilDate).
+pub fun ParseIso8601Utc(iso: String) -> I64 ! s3_core.S3Error {
+	if iso.Len() < 20 || iso.ByteAt(4) != b'-' || iso.ByteAt(7) != b'-' ||
+			(iso.ByteAt(10) != b'T' && iso.ByteAt(10) != b't') || iso.ByteAt(13) != b':' ||
+			iso.ByteAt(16) != b':' {
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "invalid ISO-8601 timestamp"))
+	}
+	let year = s3_core.ParseFixedDigits(iso, 0, 4) ?? -1
+	let month = s3_core.ParseFixedDigits(iso, 5, 2) ?? -1
+	let day = s3_core.ParseFixedDigits(iso, 8, 2) ?? -1
+	let hour = s3_core.ParseFixedDigits(iso, 11, 2) ?? -1
+	let min = s3_core.ParseFixedDigits(iso, 14, 2) ?? -1
+	let sec = s3_core.ParseFixedDigits(iso, 17, 2) ?? -1
+	if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 ||
+			hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "out-of-range ISO-8601 timestamp"))
+	}
+	let days = s3_core.UnixDaysFromCivil(year, month, day)
+	.Ok(days * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+// --- SigV4 URI / Query Parsing & Encoding ---
+
+const SIGV4_HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
+
+@NoGC
+fun IsSigV4Unreserved(b: U8) -> Bool {
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
+		b == b'-' || b == b'_' || b == b'.' || b == b'~'
+}
+
+/// AWS SigV4 URI-encoding (`encodeSlash = false` preserves `/` in canonical URI paths).
+pub fun SigV4UriEncode(s: String, encodeSlash: Bool) -> String {
+	let bs = s.Bytes()
+	var needsEncode = false
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if !(IsSigV4Unreserved(b) || (!encodeSlash && b == b'/')) {
+			needsEncode = true
+			break
+		}
+		i += 1
+	}
+	if !needsEncode {
+		return s
+	}
+	let sb = StringBuilder.WithCapacity(bs.Len() + 16)
+	i = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if IsSigV4Unreserved(b) || (!encodeSlash && b == b'/') {
+			sb.AppendByte(b)
+		} else {
+			sb.AppendByte(b'%')
+			sb.AppendByte(SIGV4_HEX_UPPER[(b >> 4) as I64])
+			sb.AppendByte(SIGV4_HEX_UPPER[(b & 0x0Fu8) as I64])
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Percent-decodes a URL component (`+` optionally treated as space when `plusAsSpace` is true).
+pub fun PercentDecode(s: String, plusAsSpace: Bool) -> String {
+	let bs = s.Bytes()
+	var needsDecode = false
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'%' || (plusAsSpace && b == b'+') {
+			needsDecode = true
+			break
+		}
+		i += 1
+	}
+	if !needsDecode {
+		return s
+	}
+	let out = List[U8].WithCapacity(bs.Len())
+	i = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if plusAsSpace && b == b'+' {
+			out.Push(b' ')
+			i += 1
+		} else if b == b'%' && bs.Len() - i >= 3 {
+			let hi = HexDigitVal(bs[i + 1])
+			let lo = HexDigitVal(bs[i + 2])
+			if hi >= 0 && lo >= 0 {
+				out.Push(((hi << 4) | lo) as U8)
+				i += 3
+			} else {
+				out.Push(b)
+				i += 1
+			}
+		} else {
+			out.Push(b)
+			i += 1
+		}
+	}
+	String.FromBytes(out)
+}
+
+@NoGC
+fun HexDigitVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
+	-1
+}
+
+/// Splits an HTTP request target (`"/bucket/key?a=1&b=2"`) into `.(rawPath, rawQuery)`.
+pub fun SplitPathAndQuery(target: String) -> struct(String, String) {
+	let bs = target.Bytes()
+	var qIdx: I64 = -1
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == b'?' {
+			qIdx = i
+			break
+		}
+		i += 1
+	}
+	if qIdx < 0 {
+		return .(target, "")
+	}
+	.(target.Slice(0, qIdx), target.Slice(qIdx + 1, target.Len()))
+}
+
+/// Parses a raw query string into a list of decoded `.(key, val)` pairs.
+pub fun ParseQueryPairs(rawQuery: String) -> List[struct(String, String)] {
+	let pairs: List[struct(String, String)] = []
+	if rawQuery.Len() == 0 {
+		return pairs
+	}
+	let n = rawQuery.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || rawQuery.ByteAt(i) == b'&' {
+			if i > start {
+				let seg = rawQuery.Slice(start, i)
+				var eqIdx: I64 = -1
+				var j: I64 = 0
+				for j < seg.Len() {
+					if seg.ByteAt(j) == b'=' {
+						eqIdx = j
+						break
+					}
+					j += 1
+				}
+				if eqIdx < 0 {
+					pairs.Push(.(PercentDecode(seg, false), ""))
+				} else {
+					pairs.Push(.(PercentDecode(seg.Slice(0, eqIdx), false), PercentDecode(seg.Slice(eqIdx + 1, seg.Len()), false)))
+				}
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	pairs
+}
+
+/// Looks up the first value for `key` in `pairs`.
+pub fun GetQueryParam(pairs: List[struct(String, String)], key: String) -> ?String {
+	for p in pairs {
+		if p.0 == key {
+			return .Some(p.1)
+		}
+	}
+	.None
+}
+
+/// Returns `true` if `key` exists in `pairs` (even with empty value, e.g. `?uploads`).
+pub fun HasQueryParam(pairs: List[struct(String, String)], key: String) -> Bool {
+	for p in pairs {
+		if p.0 == key {
+			return true
+		}
+	}
+	false
+}
+
+fun CanonicalQueryString(pairs: List[struct(String, String)], excludeKey: String) -> String {
+	if pairs.Len() == 0 {
+		return ""
+	}
+	let encoded = List[struct(String, String)].WithCapacity(pairs.Len())
+	for p in pairs {
+		if excludeKey.Len() > 0 && p.0 == excludeKey {
+			continue
+		}
+		encoded.Push(.(SigV4UriEncode(p.0, true), SigV4UriEncode(p.1, true)))
+	}
+	if encoded.Len() == 0 {
+		return ""
+	}
+	// AWS SigV4 requires sorting by URI-encoded parameter name first, then value.
+	var idx: I64 = 1
+	for idx < encoded.Len() {
+		let cur = encoded[idx]
+		var j = idx
+		for j > 0 && (encoded[j - 1].0 > cur.0 || (encoded[j - 1].0 == cur.0 && encoded[j - 1].1 > cur.1)) {
+			encoded[j] = encoded[j - 1]
+			j -= 1
+		}
+		encoded[j] = cur
+		idx += 1
+	}
+	let sb = StringBuilder.WithCapacity(encoded.Len() * 24)
+	var i: I64 = 0
+	for i < encoded.Len() {
+		if i > 0 {
+			sb.AppendByte(b'&')
+		}
+		sb.Append(encoded[i].0)
+		sb.AppendByte(b'=')
+		sb.Append(encoded[i].1)
+		i += 1
+	}
+	sb.Build()
+}
+
+pub fun SplitByChar(s: String, sep: U8) -> List[String] {
+	let out: List[String] = []
+	let n = s.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || s.ByteAt(i) == sep {
+			out.Push(s.Slice(start, i))
+			start = i + 1
+		}
+		i += 1
+	}
+	out
+}

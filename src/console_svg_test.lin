@@ -1,0 +1,95 @@
+//! Zero-CDN embedded S3 Web Console tests: SVG XSS/SSRF sanitization (`svg ^0.1.0`),
+//! inline geometric icons (`icons ^0.1.0`), inline charts (`chart ^0.2.1`), strict CSP nonce,
+//! and XSS-safe SSR rendering via `loom_ui`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import lin_s3.auth
+import std.http
+import std.testing
+import std.time
+
+@Test
+fun TestConsoleZeroCdnCspNonceSvgIconsAndCharts(t: ^testing.Test) {
+	// 1. Verify `svg.SanitizeSvg` strips XSS/SSRF vectors (<script>, <foreignObject>, onload, javascript:, https://)
+	let hostileSvg = #"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" onload="alert(1)">"# +
+		"<script>alert('xss')</script>" +
+		#"<foreignObject><body onload="evil()"/></foreignObject>"# +
+		#"<a href="https://evil.example/ssrf"><path d="M2 2h20" onclick="steal()"/></a>"# +
+		#"<a xlink:href="javascript:alert(2)"><rect width="10" height="10"/></a></svg>"#
+	let cleanSvg = SanitizeConsoleSvg(hostileSvg)
+	t.Assert(cleanSvg.Contains("<svg"))
+	t.Assert(!cleanSvg.Contains("<script"))
+	t.Assert(!cleanSvg.Contains("foreignObject"))
+	t.Assert(!cleanSvg.Contains("onload"))
+	t.Assert(!cleanSvg.Contains("onclick"))
+	t.Assert(!cleanSvg.Contains("javascript:"))
+	t.Assert(!cleanSvg.Contains("evil.example"))
+
+	// 2. Verify `icons ^0.1.0` inline geometric icons
+	let driveIcon = RenderConsoleIconSvg("hard-drive", 16, "#0EA5E9")
+	let shieldIcon = RenderConsoleIconSvg("shield-check", 16, "#10B981")
+	t.Assert(driveIcon.Contains("<svg") && driveIcon.Contains("<path"))
+	t.Assert(shieldIcon.Contains("<svg") && shieldIcon.Contains("<path"))
+
+	// 3. Verify live S3 Console Overview page with inline `chart ^0.2.1` SVGs, strict CSP nonce, zero CDN, and XSS escaping
+	let dir = t.TempDir()
+	let srv = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer {
+		srv.Close()
+	}
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+	t.Equal(srv.HandleRequest(SignedReq("PUT", "/telemetry-bkt", "", "", ak, sk, now)).status, 200)
+	t.Equal(
+		srv.HandleRequest(SignedReq("PUT", "/telemetry-bkt/a<script>x</script>.txt", "", "hello-chart-bytes", ak, sk, now)).status,
+		200,
+	)
+
+	let loginResp = srv.HandleRequest(http.Request.New("POST", "/_console/login").WithBody("username=" + ak + "&password=" + sk))
+	t.Equal(loginResp.status, 302)
+	let setCookie = auth.LookupHeaderCI(loginResp.headers, "set-cookie") ?? ""
+	let cookiePair = auth.SplitByChar(setCookie, b';')[0]
+	let authHdrs: Map[String, String] = [:]
+	authHdrs.Set("Cookie", cookiePair)
+
+	let dash = srv.HandleRequest(http.Request{
+		method: "GET"
+		path: "/_console"
+		headers: authHdrs
+		body: ""
+	})
+	t.Equal(dash.status, 200)
+	let csp = auth.LookupHeaderCI(dash.headers, "content-security-policy") ?? ""
+	t.Assert(csp.Contains("default-src 'none'"))
+	t.Assert(csp.Contains("nonce-"))
+	t.Assert(!csp.Contains("unsafe-inline"))
+	t.Assert(!csp.Contains("unsafe-eval"))
+
+	// Zero CDN check
+	t.Assert(!dash.body.Contains("cdn.jsdelivr"))
+	t.Assert(!dash.body.Contains("unpkg.com"))
+	t.Assert(!dash.body.Contains("fonts.googleapis.com"))
+	t.Assert(!dash.body.Contains("cdnjs.cloudflare.com"))
+	t.Assert(!dash.body.Contains("<script"))
+
+	// Inline SVG charts & icons rendered cleanly
+	t.Assert(dash.body.Contains("<style nonce=\""))
+	t.Assert(dash.body.Contains("<svg"))
+	t.Assert(dash.body.Contains("RS(4+2) Disk Health (d0..d5)"))
+	t.Assert(dash.body.Contains("Erasure Coding &amp; Inventory") || dash.body.Contains("Erasure Coding"))
+	t.Assert(dash.body.Contains("S3 Throughput"))
+	t.Assert(dash.body.Contains("smart-http L7 Ingress"))
+
+	// Buckets page escapes XSS payload in object key via loom-ui!
+	let bktsPage = srv.HandleRequest(http.Request{
+		method: "GET"
+		path: "/_console/buckets?bucket=telemetry-bkt"
+		headers: authHdrs
+		body: ""
+	})
+	t.Equal(bktsPage.status, 200)
+	t.Assert(!bktsPage.body.Contains("<script>x</script>"))
+	t.Assert(bktsPage.body.Contains("&lt;script&gt;x&lt;/script&gt;"))
+}

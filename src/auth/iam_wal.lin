@@ -1,0 +1,325 @@
+//! IAM data models, AES-256-GCM encrypted WAL record codecs, and crash-recovery replay.
+
+import lin_s3.core as s3_core
+import std.crypto
+import std.encoding
+import std.json
+import std.rand
+import storage
+
+const MAX_AUDIT_RING: I64 = 1000
+pub const MAX_WAL_RECORD_BYTES: I64 = 65536
+const CONSOLE_SESSION_TTL_SEC: I64 = 3600
+pub const MAX_CONSOLE_SESSIONS: I64 = 1024
+
+const IAM_WAL_ENC_ENV: String = "aes256gcm-env"
+pub const IAM_WAL_ENC_ROOT: String = "aes256gcm-root"
+
+/// Access key role governing permitted S3 operations.
+pub enum IamRole {
+	Read
+	Write
+	Admin
+}
+
+def IamRole {
+	pub fun Parse(s: String) -> ?IamRole {
+		match s.ToAsciiLower() {
+			"read" => .Some(.Read)
+			"write" => .Some(.Write)
+			"admin" => .Some(.Admin)
+			_ => .None
+		}
+	}
+
+	pub fun Name(self) -> String {
+		match self {
+			.Read => "read"
+			.Write => "write"
+			.Admin => "admin"
+		}
+	}
+}
+
+/// Bucket visibility mode (`private` by default, or `public-read`).
+pub enum BucketVisibility {
+	Private
+	PublicRead
+}
+
+def BucketVisibility {
+	pub fun Name(self) -> String {
+		match self {
+			.Private => "private"
+			.PublicRead => "public-read"
+		}
+	}
+}
+
+/// Stored IAM AccessKey credential record.
+pub struct AccessKeyRecord {
+	pub accessKey: String
+	pub secretKey: String
+	pub description: String
+	pub role: IamRole
+	pub allowedBuckets: List[String]
+	pub enabled: Bool
+	pub isRoot: Bool
+	pub createdAtUnix: I64
+}
+
+/// Authenticated Web Console session bound to a CSPRNG CSRF token.
+pub struct ConsoleSession {
+	pub sessionId: String
+	pub username: String
+	pub csrfToken: String
+	pub expiresAtUnix: I64
+}
+
+/// Single structured audit event persisted to `audit.wal` and exposed in `/_console`.
+pub struct AuditEvent {
+	pub timestampIso: String
+	pub actor: String
+	pub action: String
+	pub resource: String
+	pub outcome: String
+	pub detail: String
+}
+
+/// Bootstrap options for `IamManager` (no hardcoded default passwords!).
+pub struct IamBootstrapConfig {
+	/// `"dev"` (auto-generates CSPRNG root credentials if unset) or `"prod"` (fail-closed if unset).
+	pub mode: String = "dev"
+	pub rootAccessKey: String = ""
+	pub rootPassword: String = ""
+	/// Optional Base32-encoded TOTP secret enabling 2FA for `/_console/login`.
+	pub totpSecretBase32: String = ""
+	/// Argon2id memory in KiB (default 16384 KiB = 16 MiB; tests may pass lower valid values).
+	pub argon2MemoryKiB: U32 = 16384u32
+	/// Argon2id iterations (default 2).
+	pub argon2Iterations: U32 = 2u32
+	/// Optional master key protecting sub-IAM secret keys at rest inside `<dataDir>/iam.wal`
+	/// via AES-256-GCM. When empty, secrets are encrypted with a key derived from `rootPassword`.
+	pub walEncryptionKey: String = ""
+}
+
+pub fun DeriveIamWalKey(masterKey: String, isEnvKey: Bool) -> List[U8] {
+	let domain = if isEnvKey {
+		"lin-s3-iam-wal-env-v1:"
+	} else {
+		"lin-s3-iam-wal-root-v1:"
+	}
+	let digest = crypto.Sha256((domain + masterKey).Bytes())
+	let out = List[U8].WithCapacity(digest.Len())
+	out.AppendSlice(digest.AsSlice())
+	out
+}
+
+fun EncryptIamSecretHex(
+	key: Slice[U8],
+	op: String,
+	accessKey: String,
+	secretKey: String,
+) -> struct(String, String) ! s3_core.S3Error {
+	let nonce = match rand.Bytes(12) {
+		.Ok(b) => b
+		.Err(e) => return .Err(s3_core.S3Error.Internal("CSPRNG failed for IAM WAL nonce: " + e.ToString()))
+	}
+	var cipher = match crypto.AesGcm.New(key) {
+		.Ok(c) => c
+		.Err(e) => return .Err(s3_core.S3Error.Internal("IAM WAL AES-256-GCM init failed: " + e.ToString()))
+	}
+	defer {
+		cipher.Zeroize()
+	}
+	let aad = op + "|" + accessKey
+	let ct = match cipher.Seal(nonce.AsSlice(), secretKey.Bytes(), aad.Bytes()) {
+		.Ok(b) => b
+		.Err(e) => return .Err(s3_core.S3Error.Internal("IAM WAL encrypt failed: " + e.ToString()))
+	}
+	.Ok(.(encoding.HexEncode(nonce.AsSlice()), encoding.HexEncode(ct.AsSlice())))
+}
+
+fun DecryptIamSecretHex(
+	key: Slice[U8],
+	op: String,
+	accessKey: String,
+	nonceHex: String,
+	ctHex: String,
+) -> String ! s3_core.S3Error {
+	let nonce = match encoding.HexDecode(nonceHex) {
+		.Ok(b) => b
+		.Err(_) => return .Err(s3_core.S3Error.Internal("iam.wal corrupt secret nonce hex"))
+	}
+	let ct = match encoding.HexDecode(ctHex) {
+		.Ok(b) => b
+		.Err(_) => return .Err(s3_core.S3Error.Internal("iam.wal corrupt secret ciphertext hex"))
+	}
+	var cipher = match crypto.AesGcm.New(key) {
+		.Ok(c) => c
+		.Err(e) => return .Err(s3_core.S3Error.Internal("IAM WAL AES-256-GCM init failed: " + e.ToString()))
+	}
+	defer {
+		cipher.Zeroize()
+	}
+	let aad = op + "|" + accessKey
+	let pt = match cipher.Open(nonce.AsSlice(), ct.AsSlice(), aad.Bytes()) {
+		.Ok(b) => b
+		.Err(_) => return .Err(s3_core.S3Error.Internal("iam.wal secret decryption/authentication failed (wrong key or tampered record)"))
+	}
+	.Ok(String.FromBytes(pt.AsSlice()))
+}
+
+pub fun EncodeIamCreateWalRecord(
+	walKey: Slice[U8],
+	walKeyMode: String,
+	rec: AccessKeyRecord,
+) -> String ! s3_core.S3Error {
+	let sealed = try EncryptIamSecretHex(walKey, "create", rec.accessKey, rec.secretKey)
+	let m: Map[String, json.Value] = [:]
+	m.Set("op", .Str("create"))
+	m.Set("ak", .Str(rec.accessKey))
+	m.Set("enc", .Str(walKeyMode))
+	m.Set("nonce", .Str(sealed.0))
+	m.Set("ct", .Str(sealed.1))
+	m.Set("desc", .Str(rec.description))
+	m.Set("role", .Str(rec.role.Name()))
+	let bucketArr = List[json.Value].WithCapacity(rec.allowedBuckets.Len())
+	for b in rec.allowedBuckets {
+		bucketArr.Push(.Str(b))
+	}
+	m.Set("buckets", .Arr(bucketArr))
+	m.Set("enabled", .Bool(rec.enabled))
+	m.Set("createdAtUnix", .Int(rec.createdAtUnix))
+	.Ok(json.Value.Obj(m).Stringify())
+}
+
+fun EncodeIamToggleWalRecord(accessKey: String, enabled: Bool) -> String {
+	let m: Map[String, json.Value] = [:]
+	m.Set("op", .Str("set_enabled"))
+	m.Set("ak", .Str(accessKey))
+	m.Set("enabled", .Bool(enabled))
+	json.Value.Obj(m).Stringify()
+}
+
+fun EncodeIamRevokeWalRecord(accessKey: String) -> String {
+	let m: Map[String, json.Value] = [:]
+	m.Set("op", .Str("revoke"))
+	m.Set("ak", .Str(accessKey))
+	json.Value.Obj(m).Stringify()
+}
+
+fun ReplayIamWalRecords(
+	iamWalPath: String,
+	rootUser: String,
+	walKey: Slice[U8],
+	hasEnvKey: Bool,
+	keys: Map[String, AccessKeyRecord],
+	revokedKeys: Map[String, Bool],
+) -> Unit ! s3_core.S3Error {
+	let rec = match storage.RecoverWalFile(iamWalPath, MAX_WAL_RECORD_BYTES) {
+		.Ok(r) => r
+		.Err(e) => return .Err(s3_core.S3Error.Internal("iam.wal recovery failed: " + e.ToString()))
+	}
+	if rec.corruptOffset >= 0 {
+		return .Err(s3_core.S3Error.Internal("iam.wal corrupted at offset " + rec.corruptOffset.ToString() + ": " + rec.reason))
+	}
+	if rec.truncatedTail {
+		return .Err(s3_core.S3Error.Internal("iam.wal truncated tail detected: " + rec.reason))
+	}
+	let parseOpts = json.ParseConfig{ allowDuplicateKeys: false; maxDepth: 8 }
+	for entry in rec.records {
+		let line = String.FromBytes(entry.payload.AsSlice())
+		let root = match json.ParseWith(line, parseOpts) {
+			.Ok(v) => v
+			.Err(e) => return .Err(s3_core.S3Error.Internal("iam.wal invalid JSON record: " + e.ToString()))
+		}
+		let op = root.GetStr("op") ?? ""
+		let ak = root.GetStr("ak") ?? ""
+		if ak.Len() == 0 {
+			return .Err(s3_core.S3Error.Internal("iam.wal record missing access key id"))
+		}
+		if ak == rootUser {
+			return .Err(s3_core.S3Error.Internal("iam.wal record must not mutate root access key"))
+		}
+		if op == "create" {
+			if revokedKeys.Has(ak) {
+				return .Err(s3_core.S3Error.Internal("iam.wal attempts to resurrect revoked access key: " + ak))
+			}
+			let encMode = root.GetStr("enc") ?? ""
+			if encMode == IAM_WAL_ENC_ENV && !hasEnvKey {
+				return .Err(s3_core.S3Error.BadRequest(
+					"InvalidConfig",
+					"iam.wal requires LIN_S3_IAM_WAL_KEY to decrypt persisted access keys",
+				))
+			}
+			if encMode != IAM_WAL_ENC_ENV && encMode != IAM_WAL_ENC_ROOT {
+				return .Err(s3_core.S3Error.Internal("iam.wal unsupported secret encryption mode: " + encMode))
+			}
+			if encMode == IAM_WAL_ENC_ROOT && hasEnvKey {
+				return .Err(s3_core.S3Error.BadRequest(
+					"InvalidConfig",
+					"iam.wal was encrypted with root key, not LIN_S3_IAM_WAL_KEY",
+				))
+			}
+			let nonceHex = root.GetStr("nonce") ?? ""
+			let ctHex = root.GetStr("ct") ?? ""
+			let secretKey = try DecryptIamSecretHex(walKey, "create", ak, nonceHex, ctHex)
+			let roleStr = root.GetStr("role") ?? ""
+			let role = match IamRole.Parse(roleStr) {
+				.Some(r) => r
+				.None => return .Err(s3_core.S3Error.Internal("iam.wal invalid role for " + ak))
+			}
+			let buckets: List[String] = []
+			if let .Some(arr) = root.GetArr("buckets") {
+				for item in arr {
+					if let .Some(bs) = item.AsStr() {
+						buckets.Push(bs)
+					}
+				}
+			}
+			if buckets.Len() == 0 {
+				buckets.Push("*")
+			}
+			let desc = root.GetStr("desc") ?? ""
+			let enabled = root.GetBool("enabled") ?? true
+			let createdAt = root.GetInt("createdAtUnix") ?? 0
+			keys.Set(ak, AccessKeyRecord{
+				accessKey: ak
+				secretKey: secretKey
+				description: desc
+				role: role
+				allowedBuckets: buckets
+				enabled: enabled
+				isRoot: false
+				createdAtUnix: createdAt
+			})
+		} else if op == "set_enabled" {
+			let enabled = match root.GetBool("enabled") {
+				.Some(b) => b
+				.None => return .Err(s3_core.S3Error.Internal("iam.wal set_enabled missing enabled flag"))
+			}
+			if !revokedKeys.Has(ak) {
+				if let .Some(existing) = keys.Get(ak) {
+					var updated = existing
+					updated.enabled = enabled
+					keys.Set(ak, updated)
+				}
+			}
+		} else if op == "revoke" {
+			revokedKeys.Set(ak, true)
+			_ = keys.Delete(ak)
+		} else {
+			return .Err(s3_core.S3Error.Internal("iam.wal unknown operation: " + op))
+		}
+	}
+	.Ok(.())
+}
+
+pub fun RandomHex(byteLen: I64) -> String ! s3_core.S3Error {
+	let raw = match rand.Bytes(byteLen) {
+		.Ok(b) => b
+		.Err(e) => return .Err(s3_core.S3Error.Internal("CSPRNG failed: " + e.ToString()))
+	}
+	.Ok(encoding.HexEncode(raw.AsSlice()))
+}

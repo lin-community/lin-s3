@@ -5,299 +5,47 @@
 
 import lin_s3.core as s3_core
 import std.crypto
-import std.encoding
 import std.hash
-import std.strings
 
-/// Maximum allowed clock skew between client `X-Amz-Date` and server UTC clock (15 minutes).
-pub const SIGV4_MAX_SKEW_SEC: I64 = 900
-
-/// Maximum allowed Presigned URL expiration window (7 days = 604800 seconds).
-pub const SIGV4_MAX_PRESIGN_EXPIRES_SEC: I64 = 604800
-
-/// Verified SigV4 authentication identity extracted from an HTTP request.
-pub struct SigV4AuthResult {
-	pub accessKey: String
-	pub region: String
-	pub isPresigned: Bool
-	pub requestTimeUnix: I64
-}
-
-// --- UTC Calendar / ISO-8601 / AmzDate Conversion (Howard Hinnant Civil Algorithm) ---
-
-/// Formats a Unix UTC timestamp as AWS SigV4 `"YYYYMMDDTHHMMSSZ"`.
-pub fun FormatAmzDate(unixSec: I64) -> String {
-	let sec = if unixSec < 0 { 0 } else { unixSec }
-	let days = sec / 86400
-	let rem = sec % 86400
-	let hour = rem / 3600
-	let min = rem % 3600 / 60
-	let s = rem % 60
-	let ymd = s3_core.CivilFromUnixDays(days)
-	s3_core.PadFour(ymd.0) + s3_core.PadTwo(ymd.1) + s3_core.PadTwo(ymd.2) + "T" +
-		s3_core.PadTwo(hour) + s3_core.PadTwo(min) + s3_core.PadTwo(s) + "Z"
-}
-
-/// Parses `"YYYYMMDDTHHMMSSZ"` into Unix UTC seconds.
-pub fun ParseAmzDate(amzDate: String) -> I64 ! s3_core.S3Error {
-	if amzDate.Len() != 16 || amzDate.ByteAt(8) != b'T' || amzDate.ByteAt(15) != b'Z' {
-		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "malformed X-Amz-Date"))
-	}
-	let year = s3_core.ParseFixedDigits(amzDate, 0, 4) ?? -1
-	let month = s3_core.ParseFixedDigits(amzDate, 4, 2) ?? -1
-	let day = s3_core.ParseFixedDigits(amzDate, 6, 2) ?? -1
-	let hour = s3_core.ParseFixedDigits(amzDate, 9, 2) ?? -1
-	let min = s3_core.ParseFixedDigits(amzDate, 11, 2) ?? -1
-	let sec = s3_core.ParseFixedDigits(amzDate, 13, 2) ?? -1
-	if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 ||
-			hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
-		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "out-of-range X-Amz-Date"))
-	}
-	let days = s3_core.UnixDaysFromCivil(year, month, day)
-	.Ok(days * 86400 + hour * 3600 + min * 60 + sec)
-}
-
-/// Parses RFC 3339 / ISO-8601 `"YYYY-MM-DDTHH:MM:SSZ"` into Unix UTC seconds (for Object Lock RetainUntilDate).
-pub fun ParseIso8601Utc(iso: String) -> I64 ! s3_core.S3Error {
-	if iso.Len() < 20 || iso.ByteAt(4) != b'-' || iso.ByteAt(7) != b'-' ||
-			(iso.ByteAt(10) != b'T' && iso.ByteAt(10) != b't') || iso.ByteAt(13) != b':' ||
-			iso.ByteAt(16) != b':' {
-		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "invalid ISO-8601 timestamp"))
-	}
-	let year = s3_core.ParseFixedDigits(iso, 0, 4) ?? -1
-	let month = s3_core.ParseFixedDigits(iso, 5, 2) ?? -1
-	let day = s3_core.ParseFixedDigits(iso, 8, 2) ?? -1
-	let hour = s3_core.ParseFixedDigits(iso, 11, 2) ?? -1
-	let min = s3_core.ParseFixedDigits(iso, 14, 2) ?? -1
-	let sec = s3_core.ParseFixedDigits(iso, 17, 2) ?? -1
-	if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour < 0 ||
-			hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59 {
-		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "out-of-range ISO-8601 timestamp"))
-	}
-	let days = s3_core.UnixDaysFromCivil(year, month, day)
-	.Ok(days * 86400 + hour * 3600 + min * 60 + sec)
-}
-
-// --- SigV4 URI / Query / Header Canonicalization ---
-
-const SIGV4_HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
-
-@NoGC
-fun IsSigV4Unreserved(b: U8) -> Bool {
-	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') ||
-		b == b'-' || b == b'_' || b == b'.' || b == b'~'
-}
-
-/// AWS SigV4 URI-encoding (`encodeSlash = false` preserves `/` in canonical URI paths).
-pub fun SigV4UriEncode(s: String, encodeSlash: Bool) -> String {
-	let bs = s.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len() + 16)
-	var i: I64 = 0
-	for i < bs.Len() {
-		let b = bs[i]
-		if IsSigV4Unreserved(b) || (!encodeSlash && b == b'/') {
-			sb.AppendByte(b)
-		} else {
-			sb.AppendByte(b'%')
-			sb.AppendByte(SIGV4_HEX_UPPER[(b >> 4) as I64])
-			sb.AppendByte(SIGV4_HEX_UPPER[(b & 0x0Fu8) as I64])
-		}
-		i += 1
-	}
-	sb.Build()
-}
-
-/// Percent-decodes a URL component (`+` optionally treated as space when `plusAsSpace` is true).
-pub fun PercentDecode(s: String, plusAsSpace: Bool) -> String {
-	let bs = s.Bytes()
-	let out = List[U8].WithCapacity(bs.Len())
-	var i: I64 = 0
-	for i < bs.Len() {
-		let b = bs[i]
-		if plusAsSpace && b == b'+' {
-			out.Push(b' ')
-			i += 1
-		} else if b == b'%' && bs.Len() - i >= 3 {
-			let hi = HexDigitVal(bs[i + 1])
-			let lo = HexDigitVal(bs[i + 2])
-			if hi >= 0 && lo >= 0 {
-				out.Push(((hi << 4) | lo) as U8)
-				i += 3
-			} else {
-				out.Push(b)
-				i += 1
-			}
-		} else {
-			out.Push(b)
+fun ComputeSigV4SignatureRaw(
+	secretKey: String,
+	dateStamp: Slice[U8],
+	region: Slice[U8],
+	service: Slice[U8],
+	stringToSign: Slice[U8],
+) -> Array[U8, 32] {
+	let skBytes = secretKey.Bytes()
+	let keyLen = 4 + skBytes.Len()
+	var kDate: Array[U8, 32] = Array.Zero()
+	if keyLen <= 128 {
+		var keyBuf: Array[U8, 128] = Array.Zero()
+		keyBuf[0] = b'A'
+		keyBuf[1] = b'W'
+		keyBuf[2] = b'S'
+		keyBuf[3] = b'4'
+		var i: I64 = 0
+		for i < skBytes.Len() {
+			keyBuf[4 + i] = skBytes[i]
 			i += 1
 		}
+		kDate = crypto.HmacSha256(keyBuf.AsSlice()[0..keyLen], dateStamp)
+		crypto.Zeroize(keyBuf.AsSlice()[0..keyLen])
+	} else {
+		let keyBuf = List[U8].WithCapacity(keyLen)
+		keyBuf.AppendSlice(b"AWS4")
+		keyBuf.AppendSlice(skBytes)
+		kDate = crypto.HmacSha256(keyBuf.AsSlice(), dateStamp)
+		crypto.Zeroize(keyBuf.AsSlice())
 	}
-	String.FromBytes(out)
-}
-
-@NoGC
-fun HexDigitVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' {
-		return (b - b'0') as I64
-	}
-	if b >= b'a' && b <= b'f' {
-		return (b - b'a') as I64 + 10
-	}
-	if b >= b'A' && b <= b'F' {
-		return (b - b'A') as I64 + 10
-	}
-	-1
-}
-
-/// Splits an HTTP request target (`"/bucket/key?a=1&b=2"`) into `.(rawPath, rawQuery)`.
-pub fun SplitPathAndQuery(target: String) -> struct(String, String) {
-	var qIdx: I64 = -1
-	var i: I64 = 0
-	for i < target.Len() {
-		if target.ByteAt(i) == b'?' {
-			qIdx = i
-			break
-		}
-		i += 1
-	}
-	if qIdx < 0 {
-		return .(target, "")
-	}
-	.(target.Slice(0, qIdx), target.Slice(qIdx + 1, target.Len()))
-}
-
-/// Parses a raw query string into a list of decoded `.(key, val)` pairs.
-pub fun ParseQueryPairs(rawQuery: String) -> List[struct(String, String)] {
-	let pairs: List[struct(String, String)] = []
-	if rawQuery.Len() == 0 {
-		return pairs
-	}
-	let n = rawQuery.Len()
-	var start: I64 = 0
-	var i: I64 = 0
-	for i <= n {
-		if i == n || rawQuery.ByteAt(i) == b'&' {
-			if i > start {
-				let seg = rawQuery.Slice(start, i)
-				var eqIdx: I64 = -1
-				var j: I64 = 0
-				for j < seg.Len() {
-					if seg.ByteAt(j) == b'=' {
-						eqIdx = j
-						break
-					}
-					j += 1
-				}
-				if eqIdx < 0 {
-					pairs.Push(.(PercentDecode(seg, false), ""))
-				} else {
-					pairs.Push(.(PercentDecode(seg.Slice(0, eqIdx), false), PercentDecode(seg.Slice(eqIdx + 1, seg.Len()), false)))
-				}
-			}
-			start = i + 1
-		}
-		i += 1
-	}
-	pairs
-}
-
-/// Looks up the first value for `key` in `pairs`.
-pub fun GetQueryParam(pairs: List[struct(String, String)], key: String) -> ?String {
-	for p in pairs {
-		if p.0 == key {
-			return .Some(p.1)
-		}
-	}
-	.None
-}
-
-/// Returns `true` if `key` exists in `pairs` (even with empty value, e.g. `?uploads`).
-pub fun HasQueryParam(pairs: List[struct(String, String)], key: String) -> Bool {
-	for p in pairs {
-		if p.0 == key {
-			return true
-		}
-	}
-	false
-}
-
-fun CanonicalQueryString(pairs: List[struct(String, String)], excludeKey: String) -> String {
-	let encoded: List[struct(String, String)] = []
-	for p in pairs {
-		if excludeKey.Len() > 0 && p.0 == excludeKey {
-			continue
-		}
-		encoded.Push(.(SigV4UriEncode(p.0, true), SigV4UriEncode(p.1, true)))
-	}
-	// AWS SigV4 requires sorting by URI-encoded parameter name first, then value.
-	var idx: I64 = 1
-	for idx < encoded.Len() {
-		let cur = encoded[idx]
-		var j = idx
-		for j > 0 && (encoded[j - 1].0 > cur.0 || (encoded[j - 1].0 == cur.0 && encoded[j - 1].1 > cur.1)) {
-			encoded[j] = encoded[j - 1]
-			j -= 1
-		}
-		encoded[j] = cur
-		idx += 1
-	}
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < encoded.Len() {
-		if i > 0 {
-			sb.AppendByte(b'&')
-		}
-		sb.Append(encoded[i].0)
-		sb.AppendByte(b'=')
-		sb.Append(encoded[i].1)
-		i += 1
-	}
-	sb.Build()
-}
-
-fun NormalizeHeaderValue(v: String) -> String {
-	let trimmed = v.Trim()
-	let sb = StringBuilder.WithCapacity(trimmed.Len())
-	var prevSpace = false
-	var i: I64 = 0
-	for i < trimmed.Len() {
-		let b = trimmed.ByteAt(i)
-		if b == b' ' || b == b'\t' {
-			if !prevSpace {
-				sb.AppendByte(b' ')
-				prevSpace = true
-			}
-		} else {
-			sb.AppendByte(b)
-			prevSpace = false
-		}
-		i += 1
-	}
-	sb.Build()
-}
-
-pub fun LookupHeaderCI(headers: Map[String, String], lowerName: String) -> ?String {
-	for k, v in headers {
-		if k.ToAsciiLower() == lowerName {
-			return .Some(v)
-		}
-	}
-	.None
-}
-
-pub fun SplitByChar(s: String, sep: U8) -> List[String] {
-	let out: List[String] = []
-	let n = s.Len()
-	var start: I64 = 0
-	var i: I64 = 0
-	for i <= n {
-		if i == n || s.ByteAt(i) == sep {
-			out.Push(s.Slice(start, i))
-			start = i + 1
-		}
-		i += 1
-	}
-	out
+	var kRegion = crypto.HmacSha256(kDate.AsSlice(), region)
+	crypto.Zeroize(kDate.AsSlice())
+	var kService = crypto.HmacSha256(kRegion.AsSlice(), service)
+	crypto.Zeroize(kRegion.AsSlice())
+	var kSigning = crypto.HmacSha256(kService.AsSlice(), b"aws4_request")
+	crypto.Zeroize(kService.AsSlice())
+	let sig = crypto.HmacSha256(kSigning.AsSlice(), stringToSign)
+	crypto.Zeroize(kSigning.AsSlice())
+	sig
 }
 
 /// Derives the 32-byte AWS SigV4 signing key (`HMAC-SHA256` 4-step chain) and computes hex signature.
@@ -308,61 +56,73 @@ pub fun ComputeSigV4Signature(
 	service: String,
 	stringToSign: String,
 ) -> String {
-	let kDate = crypto.HmacSha256(("AWS4" + secretKey).Bytes(), dateStamp.Bytes())
-	let kRegion = crypto.HmacSha256(kDate.AsSlice(), region.Bytes())
-	let kService = crypto.HmacSha256(kRegion.AsSlice(), service.Bytes())
-	let kSigning = crypto.HmacSha256(kService.AsSlice(), "aws4_request".Bytes())
-	let sig = crypto.HmacSha256(kSigning.AsSlice(), stringToSign.Bytes())
-	encoding.HexEncode(sig.AsSlice())
+	let sig = ComputeSigV4SignatureRaw(
+		secretKey,
+		dateStamp.Bytes(),
+		region.Bytes(),
+		service.Bytes(),
+		stringToSign.Bytes(),
+	)
+	var hexOut: Array[U8, 64] = Array.Zero()
+	WriteHexLower32(hexOut.AsSlice(), 0, sig)
+	String.FromBytes(hexOut.AsSlice())
 }
 
-fun BuildCanonicalRequest(
-	method: String,
-	rawPath: String,
-	queryPairs: List[struct(String, String)],
-	excludeQueryKey: String,
-	headers: Map[String, String],
-	signedHeadersList: List[String],
-	payloadHash: String,
-) -> String ! s3_core.S3Error {
-	let decodedPath = PercentDecode(rawPath, false)
-	let canonUri = if decodedPath.Len() == 0 {
-		"/"
-	} else {
-		SigV4UriEncode(decodedPath, false)
-	}
-	let canonQuery = CanonicalQueryString(queryPairs, excludeQueryKey)
-
-	let canonHdrs = StringBuilder.New()
-	let signedHdrsJoined = StringBuilder.New()
-	let seenSigned: Map[String, Bool] = [:]
+fun CopyBytesInto(dst: Slice[U8], off: I64, src: Slice[U8]) -> I64 {
 	var i: I64 = 0
-	for i < signedHeadersList.Len() {
-		let hName = signedHeadersList[i].Trim().ToAsciiLower()
-		if hName.Len() == 0 {
-			return .Err(s3_core.S3Error.SignatureMismatch("empty signed header name"))
-		}
-		if seenSigned.Has(hName) {
-			return .Err(s3_core.S3Error.SignatureMismatch("duplicate signed header: " + hName))
-		}
-		seenSigned.Set(hName, true)
-		let hVal = match LookupHeaderCI(headers, hName) {
-			.Some(v) => NormalizeHeaderValue(v)
-			.None => return .Err(s3_core.S3Error.SignatureMismatch("missing signed header: " + hName))
-		}
-		canonHdrs.Append(hName)
-		canonHdrs.AppendByte(b':')
-		canonHdrs.Append(hVal)
-		canonHdrs.AppendByte(b'\n')
-		if i > 0 {
-			signedHdrsJoined.AppendByte(b';')
-		}
-		signedHdrsJoined.Append(hName)
+	for i < src.Len() {
+		dst[off + i] = src[i]
 		i += 1
 	}
+	off + src.Len()
+}
 
-	.Ok(method + "\n" + canonUri + "\n" + canonQuery + "\n" + canonHdrs.Build() + "\n" +
-		signedHdrsJoined.Build() + "\n" + payloadHash)
+fun SignCanonicalDigest(
+	secretKey: String,
+	amzDate: Slice[U8],
+	dateStamp: Slice[U8],
+	region: Slice[U8],
+	canonDigest: Array[U8, 32],
+) -> Array[U8, 32] {
+	// "AWS4-HMAC-SHA256\n" (17) + amzDate (16) + "\n" (1) + dateStamp (8) + "/" (1)
+	// + region + "/s3/aws4_request\n" (17) + hex(64) = 124 + region.Len()
+	let totalLen = 124 + region.Len()
+	if totalLen <= 256 {
+		var sts: Array[U8, 256] = Array.Zero()
+		var off: I64 = 0
+		off = CopyBytesInto(sts.AsSlice(), off, b"AWS4-HMAC-SHA256\n")
+		off = CopyBytesInto(sts.AsSlice(), off, amzDate)
+		sts[off] = b'\n'
+		off += 1
+		off = CopyBytesInto(sts.AsSlice(), off, dateStamp)
+		sts[off] = b'/'
+		off += 1
+		off = CopyBytesInto(sts.AsSlice(), off, region)
+		off = CopyBytesInto(sts.AsSlice(), off, b"/s3/aws4_request\n")
+		WriteHexLower32(sts.AsSlice(), off, canonDigest)
+		off += 64
+		return ComputeSigV4SignatureRaw(secretKey, dateStamp, region, b"s3", sts.AsSlice()[0..off])
+	}
+	let sts = List[U8].WithCapacity(totalLen)
+	sts.AppendSlice(b"AWS4-HMAC-SHA256\n")
+	sts.AppendSlice(amzDate)
+	sts.Push(b'\n')
+	sts.AppendSlice(dateStamp)
+	sts.Push(b'/')
+	sts.AppendSlice(region)
+	sts.AppendSlice(b"/s3/aws4_request\n")
+	var hexBuf: Array[U8, 64] = Array.Zero()
+	WriteHexLower32(hexBuf.AsSlice(), 0, canonDigest)
+	sts.AppendSlice(hexBuf.AsSlice())
+	ComputeSigV4SignatureRaw(secretKey, dateStamp, region, b"s3", sts.AsSlice())
+}
+
+fun CopyLower64(dst: Slice[U8], src: Slice[U8]) {
+	var i: I64 = 0
+	for i < 64 {
+		dst[i] = ToLowerByte(src[i])
+		i += 1
+	}
 }
 
 /// Verifies an AWS SigV4 `Authorization` header against `lookupSecret(accessKey)` at `nowUnix`.
@@ -376,46 +136,64 @@ pub fun VerifySigV4Header(
 	nowUnix: I64,
 	lookupSecret: (String) -> ?String,
 ) -> SigV4AuthResult ! s3_core.S3Error {
-	let authHdr = match LookupHeaderCI(headers, "authorization") {
-		.Some(v) => v.Trim()
+	let authHdrRaw = match LookupHeaderCI(headers, "authorization") {
+		.Some(v) => v
 		.None => return .Err(s3_core.S3Error.AccessDenied("missing Authorization header"))
+	}
+	let authBytes = authHdrRaw.Bytes()
+	let .(as0, ae0) = TrimBounds(authBytes, 0, authBytes.Len())
+	let authHdr = if as0 == 0 && ae0 == authBytes.Len() {
+		authHdrRaw
+	} else {
+		authHdrRaw.Slice(as0, ae0)
 	}
 	if !authHdr.StartsWith("AWS4-HMAC-SHA256 ") {
 		return .Err(s3_core.S3Error.SignatureMismatch("unsupported authorization algorithm"))
 	}
-	let rest = authHdr.Slice(17, authHdr.Len())
-	let parts = SplitByChar(rest, b',')
+	let restBytes = authHdr.Bytes()
+	let restEnd = restBytes.Len()
 	var credStr = ""
 	var signedHdrsStr = ""
-	var sigHex = ""
-	for p in parts {
-		let tp = p.Trim()
-		if tp.StartsWith("Credential=") {
-			credStr = tp.Slice(11, tp.Len())
-		} else if tp.StartsWith("SignedHeaders=") {
-			signedHdrsStr = tp.Slice(14, tp.Len())
-		} else if tp.StartsWith("Signature=") {
-			sigHex = tp.Slice(10, tp.Len()).ToAsciiLower()
+	var sigSlice = ""
+	var segStart: I64 = 17
+	var idx: I64 = 17
+	for idx <= restEnd {
+		if idx == restEnd || restBytes[idx] == b',' {
+			let .(ps, pe) = TrimBounds(restBytes, segStart, idx)
+			let pLen = pe - ps
+			if pLen >= 11 && authHdr.Slice(ps, ps + 11) == "Credential=" {
+				credStr = authHdr.Slice(ps + 11, pe)
+			} else if pLen >= 14 && authHdr.Slice(ps, ps + 14) == "SignedHeaders=" {
+				signedHdrsStr = authHdr.Slice(ps + 14, pe)
+			} else if pLen >= 10 && authHdr.Slice(ps, ps + 10) == "Signature=" {
+				sigSlice = authHdr.Slice(ps + 10, pe)
+			}
+			segStart = idx + 1
 		}
+		idx += 1
 	}
-	if credStr.Len() == 0 || signedHdrsStr.Len() == 0 || sigHex.Len() != 64 {
+	if credStr.Len() == 0 || signedHdrsStr.Len() == 0 || sigSlice.Len() != 64 {
 		return .Err(s3_core.S3Error.SignatureMismatch("malformed Authorization header parameters"))
 	}
 
-	let credParts = SplitByChar(credStr, b'/')
-	if credParts.Len() != 5 || credParts[3] != "s3" || credParts[4] != "aws4_request" {
-		return .Err(s3_core.S3Error.SignatureMismatch("invalid SigV4 credential scope"))
+	let .(accessKey, dateStamp, region) = match ParseCredentialScope(credStr) {
+		.Some(parts) => parts
+		.None => return .Err(s3_core.S3Error.SignatureMismatch("invalid SigV4 credential scope"))
 	}
-	let accessKey = credParts[0]
-	let dateStamp = credParts[1]
-	let region = credParts[2]
 	if expectedRegion.Len() > 0 && region != expectedRegion {
 		return .Err(s3_core.S3Error.SignatureMismatch("credential region mismatch"))
 	}
 
-	let amzDate = match LookupHeaderCI(headers, "x-amz-date") {
-		.Some(v) => v.Trim()
+	let amzDateRaw = match LookupHeaderCI(headers, "x-amz-date") {
+		.Some(v) => v
 		.None => return .Err(s3_core.S3Error.AccessDenied("missing X-Amz-Date header"))
+	}
+	let adBytes = amzDateRaw.Bytes()
+	let .(ads, ade) = TrimBounds(adBytes, 0, adBytes.Len())
+	let amzDate = if ads == 0 && ade == adBytes.Len() {
+		amzDateRaw
+	} else {
+		amzDateRaw.Slice(ads, ade)
 	}
 	let reqUnix = try ParseAmzDate(amzDate)
 	if !amzDate.StartsWith(dateStamp) {
@@ -430,25 +208,39 @@ pub fun VerifySigV4Header(
 		return .Err(s3_core.S3Error.RequestTimeTooSkewed("request timestamp skew exceeds 15 minutes"))
 	}
 
-	// Verify payload hash (x-amz-content-sha256) or UNSIGNED-PAYLOAD.
-	let actualBodySha = hash.Sha256Hex(body)
-	let payloadHash = match LookupHeaderCI(headers, "x-amz-content-sha256") {
+	// Verify payload hash (x-amz-content-sha256) or UNSIGNED-PAYLOAD with zero heap allocations.
+	var payloadHashHex: Array[U8, 64] = Array.Zero()
+	var isUnsignedPayload = false
+	match LookupHeaderCI(headers, "x-amz-content-sha256") {
 		.Some(v) => {
-			let tv = v.Trim()
+			let vb = v.Bytes()
+			let .(vs, ve) = TrimBounds(vb, 0, vb.Len())
+			let tv = v.Slice(vs, ve)
 			if tv == "UNSIGNED-PAYLOAD" {
-				"UNSIGNED-PAYLOAD"
+				isUnsignedPayload = true
 			} else {
-				let lower = tv.ToAsciiLower()
-				if !crypto.ConstantTimeEq(lower.Bytes(), actualBodySha.Bytes()) {
+				let actualDigest = hash.Sha256(body)
+				WriteHexLower32(payloadHashHex.AsSlice(), 0, actualDigest)
+				if ve - vs != 64 {
 					return .Err(s3_core.S3Error.BadRequest(
 						"XAmzContentSHA256Mismatch",
 						"provided x-amz-content-sha256 does not match body",
 					))
 				}
-				lower
+				var providedBodyHex: Array[U8, 64] = Array.Zero()
+				CopyLower64(providedBodyHex.AsSlice(), vb[vs..ve])
+				if !crypto.ConstantTimeEq(providedBodyHex.AsSlice(), payloadHashHex.AsSlice()) {
+					return .Err(s3_core.S3Error.BadRequest(
+						"XAmzContentSHA256Mismatch",
+						"provided x-amz-content-sha256 does not match body",
+					))
+				}
 			}
 		}
-		.None => actualBodySha
+		.None => {
+			let actualDigest = hash.Sha256(body)
+			WriteHexLower32(payloadHashHex.AsSlice(), 0, actualDigest)
+		}
 	}
 
 	let secret = match lookupSecret(accessKey) {
@@ -456,26 +248,31 @@ pub fun VerifySigV4Header(
 		.None => return .Err(s3_core.S3Error.AccessDenied("unknown or disabled AccessKeyId"))
 	}
 
-	let signedList = SplitByChar(signedHdrsStr, b';')
-	var hasSignedHost = false
-	var hasSignedAmzDate = false
-	for sh in signedList {
-		let lowerSh = sh.Trim().ToAsciiLower()
-		if lowerSh == "host" {
-			hasSignedHost = true
-		} else if lowerSh == "x-amz-date" {
-			hasSignedAmzDate = true
-		}
-	}
-	if !hasSignedHost || !hasSignedAmzDate {
+	if !CheckRequiredSignedHeaders(signedHdrsStr, true) {
 		return .Err(s3_core.S3Error.SignatureMismatch("SigV4 SignedHeaders must include host and x-amz-date"))
 	}
-	let canonReq = try BuildCanonicalRequest(method, rawPath, queryPairs, "", headers, signedList, payloadHash)
-	let scope = dateStamp + "/" + region + "/s3/aws4_request"
-	let stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hash.Sha256Hex(canonReq.Bytes())
-	let expectedSig = ComputeSigV4Signature(secret, dateStamp, region, "s3", stringToSign)
 
-	if !crypto.ConstantTimeEq(sigHex.Bytes(), expectedSig.Bytes()) {
+	let payloadHashSlice = if isUnsignedPayload {
+		b"UNSIGNED-PAYLOAD"
+	} else {
+		payloadHashHex.AsSlice()
+	}
+	let canonDigest = try HashCanonicalRequestFromSignedStr(
+		method,
+		rawPath,
+		queryPairs,
+		"",
+		headers,
+		signedHdrsStr,
+		payloadHashSlice,
+	)
+	let expectedRaw = SignCanonicalDigest(secret, amzDate.Bytes(), dateStamp.Bytes(), region.Bytes(), canonDigest)
+	var expectedHex: Array[U8, 64] = Array.Zero()
+	WriteHexLower32(expectedHex.AsSlice(), 0, expectedRaw)
+	var providedSigHex: Array[U8, 64] = Array.Zero()
+	CopyLower64(providedSigHex.AsSlice(), sigSlice.Bytes())
+
+	if !crypto.ConstantTimeEq(providedSigHex.AsSlice(), expectedHex.AsSlice()) {
 		return .Err(s3_core.S3Error.SignatureMismatch("the request signature we calculated does not match"))
 	}
 
@@ -505,10 +302,10 @@ pub fun VerifyPresignedUrl(
 	let amzDate = GetQueryParam(queryPairs, "X-Amz-Date") ?? ""
 	let expiresStr = GetQueryParam(queryPairs, "X-Amz-Expires") ?? ""
 	let signedHdrsStr = GetQueryParam(queryPairs, "X-Amz-SignedHeaders") ?? ""
-	let sigHex = (GetQueryParam(queryPairs, "X-Amz-Signature") ?? "").ToAsciiLower()
+	let sigRaw = GetQueryParam(queryPairs, "X-Amz-Signature") ?? ""
 
 	if credStr.Len() == 0 || amzDate.Len() == 0 || expiresStr.Len() == 0 ||
-			signedHdrsStr.Len() == 0 || sigHex.Len() != 64 {
+			signedHdrsStr.Len() == 0 || sigRaw.Len() != 64 {
 		return .Err(s3_core.S3Error.AccessDenied("incomplete presigned URL query parameters"))
 	}
 
@@ -525,13 +322,10 @@ pub fun VerifyPresignedUrl(
 		return .Err(s3_core.S3Error.AccessDenied("presigned URL has expired"))
 	}
 
-	let credParts = SplitByChar(credStr, b'/')
-	if credParts.Len() != 5 || credParts[3] != "s3" || credParts[4] != "aws4_request" {
-		return .Err(s3_core.S3Error.SignatureMismatch("invalid presigned credential scope"))
+	let .(accessKey, dateStamp, region) = match ParseCredentialScope(credStr) {
+		.Some(parts) => parts
+		.None => return .Err(s3_core.S3Error.SignatureMismatch("invalid presigned credential scope"))
 	}
-	let accessKey = credParts[0]
-	let dateStamp = credParts[1]
-	let region = credParts[2]
 	if !amzDate.StartsWith(dateStamp) {
 		return .Err(s3_core.S3Error.SignatureMismatch("presigned X-Amz-Date does not match credential date"))
 	}
@@ -544,30 +338,25 @@ pub fun VerifyPresignedUrl(
 		.None => return .Err(s3_core.S3Error.AccessDenied("unknown or disabled AccessKeyId"))
 	}
 
-	let signedList = SplitByChar(signedHdrsStr, b';')
-	var hasSignedHost = false
-	for sh in signedList {
-		if sh.Trim().ToAsciiLower() == "host" {
-			hasSignedHost = true
-		}
-	}
-	if !hasSignedHost {
+	if !CheckRequiredSignedHeaders(signedHdrsStr, false) {
 		return .Err(s3_core.S3Error.SignatureMismatch("presigned X-Amz-SignedHeaders must include host"))
 	}
-	let canonReq = try BuildCanonicalRequest(
+	let canonDigest = try HashCanonicalRequestFromSignedStr(
 		method,
 		rawPath,
 		queryPairs,
 		"X-Amz-Signature",
 		headers,
-		signedList,
-		"UNSIGNED-PAYLOAD",
+		signedHdrsStr,
+		b"UNSIGNED-PAYLOAD",
 	)
-	let scope = dateStamp + "/" + region + "/s3/aws4_request"
-	let stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hash.Sha256Hex(canonReq.Bytes())
-	let expectedSig = ComputeSigV4Signature(secret, dateStamp, region, "s3", stringToSign)
+	let expectedRaw = SignCanonicalDigest(secret, amzDate.Bytes(), dateStamp.Bytes(), region.Bytes(), canonDigest)
+	var expectedHex: Array[U8, 64] = Array.Zero()
+	WriteHexLower32(expectedHex.AsSlice(), 0, expectedRaw)
+	var providedSigHex: Array[U8, 64] = Array.Zero()
+	CopyLower64(providedSigHex.AsSlice(), sigRaw.Bytes())
 
-	if !crypto.ConstantTimeEq(sigHex.Bytes(), expectedSig.Bytes()) {
+	if !crypto.ConstantTimeEq(providedSigHex.AsSlice(), expectedHex.AsSlice()) {
 		return .Err(s3_core.S3Error.SignatureMismatch("presigned URL signature mismatch"))
 	}
 
@@ -600,16 +389,25 @@ pub fun SignRequestV4(
 	headers.Set("x-amz-date", amzDate)
 
 	let pairs = ParseQueryPairs(rawQuery)
-	let signedList = ["host", "x-amz-content-sha256", "x-amz-date"]
-	let canonReq = match BuildCanonicalRequest(method, rawPath, pairs, "", headers, signedList, payloadHash) {
-		.Ok(s) => s
-		.Err(_) => ""
+	let canonDigest: Array[U8, 32] = match HashCanonicalRequestFromSignedStr(
+		method,
+		rawPath,
+		pairs,
+		"",
+		headers,
+		"host;x-amz-content-sha256;x-amz-date",
+		payloadHash.Bytes(),
+	) {
+		.Ok(d) => d
+		.Err(_) => Array[U8, 32].Zero()
 	}
+	let sigRaw = SignCanonicalDigest(secretKey, amzDate.Bytes(), dateStamp.Bytes(), region.Bytes(), canonDigest)
+	var sigHex: Array[U8, 64] = Array.Zero()
+	WriteHexLower32(sigHex.AsSlice(), 0, sigRaw)
 	let scope = dateStamp + "/" + region + "/s3/aws4_request"
-	let stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hash.Sha256Hex(canonReq.Bytes())
-	let sig = ComputeSigV4Signature(secretKey, dateStamp, region, "s3", stringToSign)
 	let auth = "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + scope +
-		", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" + sig
+		", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" +
+		String.FromBytes(sigHex.AsSlice())
 	headers.Set("Authorization", auth)
 	headers
 }
@@ -637,12 +435,13 @@ pub fun PresignPathV4(
 	]
 	let headers: Map[String, String] = [:]
 	headers.Set("host", host)
-	let canonReq = match BuildCanonicalRequest(method, rawPath, pairs, "X-Amz-Signature", headers, ["host"], "UNSIGNED-PAYLOAD") {
-		.Ok(s) => s
-		.Err(_) => ""
+	let canonDigest: Array[U8, 32] = match HashCanonicalRequestFromSignedStr(method, rawPath, pairs, "X-Amz-Signature", headers, "host", b"UNSIGNED-PAYLOAD") {
+		.Ok(d) => d
+		.Err(_) => Array[U8, 32].Zero()
 	}
-	let stringToSign = "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hash.Sha256Hex(canonReq.Bytes())
-	let sig = ComputeSigV4Signature(secretKey, dateStamp, region, "s3", stringToSign)
-	let qs = CanonicalQueryString(pairs, "") + "&X-Amz-Signature=" + sig
+	let sigRaw = SignCanonicalDigest(secretKey, amzDate.Bytes(), dateStamp.Bytes(), region.Bytes(), canonDigest)
+	var sigHex: Array[U8, 64] = Array.Zero()
+	WriteHexLower32(sigHex.AsSlice(), 0, sigRaw)
+	let qs = CanonicalQueryString(pairs, "") + "&X-Amz-Signature=" + String.FromBytes(sigHex.AsSlice())
 	rawPath + "?" + qs
 }

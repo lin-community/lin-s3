@@ -1,0 +1,458 @@
+//! `ErasureStore` object write, streaming multipart commit, read with bit-rot
+//! reconstruction, metadata lookup, and WORM-enforced deletion.
+
+import lin_s3.core as s3_core
+import magic_mime
+import std.fs
+import std.hash
+import std.time
+import storage
+
+def ErasureStore {
+	internal fun CommitPreparedShardSlices(
+		self,
+		bucket: String,
+		key: String,
+		size: I64,
+		shardSize: I64,
+		shardSlices: Slice[Slice[U8]],
+		ct: String,
+		etag: String,
+		crc32c: U32,
+		opts: PutObjectOptions,
+		now: I64,
+	) -> ObjectMeta ! s3_core.S3Error {
+		match self.encoder.Encode(shardSlices) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(s3_core.S3Error.Internal("RS encode failed: " + e.ToString()))
+		}
+
+		let shardHashes = List[String].WithCapacity(RS_TOTAL_SHARDS)
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			shardHashes.Push(hash.Sha256Hex(shardSlices[s]))
+			s += 1
+		}
+
+		let meta = ObjectMeta{
+			bucket: bucket
+			key: key
+			size: size
+			shardSize: shardSize
+			etag: etag
+			contentType: ct
+			lastModifiedUnix: now
+			lastModifiedIso: s3_core.FormatIso8601Utc(now)
+			shardSha256: shardHashes
+			customMeta: opts.customMeta
+			retainUntilUnix: opts.retainUntilUnix
+			lockMode: opts.lockMode
+			crc32c: crc32c
+		}
+		let metaJson = EncodeObjectMetaJson(meta)
+
+		// Atomically persist all 6 shards + 6 metadata copies to d0..d5.
+		var writtenDisks: I64 = 0
+		s = 0
+		for s < RS_TOTAL_SHARDS {
+			let shardOk = AtomicWriteBytes(self.ShardPath(s, bucket, key), shardSlices[s]).IsOk()
+			let metaOk = AtomicWriteText(self.MetaPath(s, bucket, key), metaJson).IsOk()
+			if shardOk && metaOk {
+				writtenDisks += 1
+			}
+			s += 1
+		}
+		if writtenDisks < RS_DATA_SHARDS {
+			return .Err(s3_core.S3Error.Internal("failed to persist quorum (>=4) erasure shards"))
+		}
+
+		var guard = self.index.Write()
+		let st = guard.Get()
+		match st.objects.Get(bucket) {
+			.Some(objMap) => {
+				objMap.Set(key, meta)
+				st.objects.Set(bucket, objMap)
+			}
+			.None => {
+				let objMap: Map[String, ObjectMeta] = [:]
+				objMap.Set(key, meta)
+				st.objects.Set(bucket, objMap)
+			}
+		}
+		guard.Unlock()
+		.Ok(meta)
+	}
+
+	internal fun CommitPreparedShards(
+		self,
+		bucket: String,
+		key: String,
+		size: I64,
+		shardSize: I64,
+		shardLists: List[List[U8]],
+		ct: String,
+		etag: String,
+		crc32c: U32,
+		opts: PutObjectOptions,
+		now: I64,
+	) -> ObjectMeta ! s3_core.S3Error {
+		let shardSlices = List[Slice[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			shardSlices.Push(shardLists[s].AsSlice())
+			s += 1
+		}
+		self.CommitPreparedShardSlices(bucket, key, size, shardSize, shardSlices.AsSlice(), ct, etag, crc32c, opts, now)
+	}
+
+	/// Encodes `data` into 4 data + 2 parity Reed-Solomon shards, computes per-shard SHA-256 digests,
+	/// and atomically writes all 6 shards & metadata copies to `d0..d5`.
+	pub fun PutObject(
+		self,
+		bucket: String,
+		key: String,
+		data: List[U8],
+		opts: PutObjectOptions,
+	) -> ObjectMeta ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		if data.Len() > self.MaxObjectBytes() {
+			return .Err(s3_core.S3Error.BadRequest("EntityTooLarge", "object exceeds max size limit"))
+		}
+		_ = try self.HeadBucket(bucket)
+		let now = time.SystemTime.Now().UnixSeconds()
+		// Enforce WORM Object Lock immutability on overwrite (covers both direct PUT and Multipart Complete).
+		var oldEtag = ""
+		if let .Ok(existing) = self.HeadObject(bucket, key) {
+			if existing.retainUntilUnix > now {
+				return .Err(s3_core.S3Error.AccessDenied("object is protected by WORM Object Lock retention until " + s3_core.FormatIso8601Utc(existing.retainUntilUnix)))
+			}
+			oldEtag = existing.etag
+		}
+
+		let size = data.Len()
+		let shardSize = if size == 0 {
+			1
+		} else {
+			(size + RS_DATA_SHARDS - 1) / RS_DATA_SHARDS
+		}
+
+		// Zero-copy slice full data shards directly from `dataSlice`; only allocate padded tail & 2 parity shards.
+		let dataSlice = data.AsSlice()
+		let ownedBufs = List[List[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		let shardSlices = List[Slice[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			if s < RS_DATA_SHARDS {
+				let start = s * shardSize
+				if start <= size && size - start >= shardSize {
+					shardSlices.Push(dataSlice[start..start + shardSize])
+				} else {
+					let buf = List[U8].WithCapacity(shardSize)
+					if start < size {
+						buf.AppendSlice(dataSlice[start..size])
+					}
+					storage.EnsureListLen(buf, shardSize)
+					shardSlices.Push(buf.AsSlice())
+					ownedBufs.Push(buf)
+				}
+			} else {
+				let buf = List[U8].WithCapacity(shardSize)
+				storage.EnsureListLen(buf, shardSize)
+				shardSlices.Push(buf.AsSlice())
+				ownedBufs.Push(buf)
+			}
+			s += 1
+		}
+
+		let ct = if opts.contentType.Len() > 0 {
+			opts.contentType
+		} else {
+			let headLen = if size > 512 { 512 } else { size }
+			let detected = magic_mime.DetectFileType(dataSlice[0..headLen]).MimeType()
+			if detected.Len() > 0 {
+				detected
+			} else {
+				"application/octet-stream"
+			}
+		}
+		let etag = if opts.etagOverride.Len() > 0 {
+			opts.etagOverride
+		} else {
+			"\"" + hash.Sha256Hex(dataSlice) + "\""
+		}
+		let crc32c = storage.Crc32c(dataSlice)
+		let meta = try self.CommitPreparedShardSlices(
+			bucket,
+			key,
+			size,
+			shardSize,
+			shardSlices.AsSlice(),
+			ct,
+			etag,
+			crc32c,
+			opts,
+			now,
+		)
+		// Keep `ownedBufs` live across `CommitPreparedShardSlices`.
+		_ = ownedBufs.Len()
+		if oldEtag.Len() > 0 && oldEtag != meta.etag {
+			_ = fs.Remove(self.StagedObjectPath(bucket, key, oldEtag))
+		}
+		.Ok(meta)
+	}
+
+	/// Streaming-friendly multipart commit: reads staged `partPaths` sequentially directly into the
+	/// 4 Reed-Solomon data shards (avoiding a duplicate full-object `combined` buffer allocation),
+	/// computes streaming CRC32C / MIME sniff / RS parity shards, and atomically commits to `d0..d5`.
+	pub fun PutObjectFromFiles(
+		self,
+		bucket: String,
+		key: String,
+		partPaths: List[String],
+		totalSize: I64,
+		opts: PutObjectOptions,
+	) -> ObjectMeta ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		if totalSize < 0 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "totalSize must be non-negative"))
+		}
+		if totalSize > self.MaxObjectBytes() {
+			return .Err(s3_core.S3Error.BadRequest("EntityTooLarge", "object exceeds max size limit"))
+		}
+		_ = try self.HeadBucket(bucket)
+		let now = time.SystemTime.Now().UnixSeconds()
+		// Enforce WORM Object Lock immutability on overwrite.
+		var oldEtag = ""
+		if let .Ok(existing) = self.HeadObject(bucket, key) {
+			if existing.retainUntilUnix > now {
+				return .Err(s3_core.S3Error.AccessDenied("object is protected by WORM Object Lock retention until " + s3_core.FormatIso8601Utc(existing.retainUntilUnix)))
+			}
+			oldEtag = existing.etag
+		}
+
+		let shardSize = if totalSize == 0 {
+			1
+		} else {
+			(totalSize + RS_DATA_SHARDS - 1) / RS_DATA_SHARDS
+		}
+
+		// Allocate ONLY the 6 RS shards (zero duplicate full-object combined buffer!).
+		let shardLists = List[List[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			let buf = List[U8].WithCapacity(shardSize)
+			if s >= RS_DATA_SHARDS {
+				AppendZeros(buf, shardSize)
+			}
+			shardLists.Push(buf)
+			s += 1
+		}
+
+		let needSniff = opts.contentType.Len() == 0
+		let headSniff = List[U8].WithCapacity(if needSniff { 512 } else { 0 })
+		let needSha = opts.etagOverride.Len() == 0
+		var shaHasher = hash.Sha256Hasher.New()
+		var crc32c: U32 = 0u32
+		var written: I64 = 0
+
+		for partPath in partPaths {
+			let partBytes = match fs.ReadBytes(partPath) {
+				.Ok(bs) => bs
+				.Err(e) => return .Err(s3_core.S3Error.Internal("failed to read staged part: " + e.ToString()))
+			}
+			let pLen = partBytes.Len()
+			if totalSize - written < pLen {
+				return .Err(s3_core.S3Error.Internal("staged part bytes exceeded declared multipart totalSize"))
+			}
+			let pSlice = partBytes.AsSlice()
+			crc32c = storage.Crc32cUpdate(crc32c, pSlice)
+			if needSha {
+				shaHasher.Update(pSlice)
+			}
+			if needSniff && headSniff.Len() < 512 && pLen > 0 {
+				let want = 512 - headSniff.Len()
+				let take = if pLen < want { pLen } else { want }
+				headSniff.AppendSlice(pSlice[0..take])
+			}
+			var off: I64 = 0
+			for off < pLen {
+				let shardIdx = written / shardSize
+				let shardRem = shardSize - shardLists[shardIdx].Len()
+				let left = pLen - off
+				let take = if left < shardRem { left } else { shardRem }
+				shardLists[shardIdx].AppendSlice(pSlice[off..off + take])
+				off += take
+				written += take
+			}
+		}
+
+		if written != totalSize {
+			return .Err(s3_core.S3Error.Internal("staged multipart size mismatch during assembly"))
+		}
+
+		s = 0
+		for s < RS_DATA_SHARDS {
+			AppendZeros(shardLists[s], shardSize - shardLists[s].Len())
+			s += 1
+		}
+
+		let ct = if opts.contentType.Len() > 0 {
+			opts.contentType
+		} else {
+			let detected = magic_mime.DetectFileType(headSniff.AsSlice()).MimeType()
+			if detected.Len() > 0 {
+				detected
+			} else {
+				"application/octet-stream"
+			}
+		}
+		let etag = if opts.etagOverride.Len() > 0 {
+			opts.etagOverride
+		} else {
+			"\"" + shaHasher.FinishHex() + "\""
+		}
+		let meta = try self.CommitPreparedShards(bucket, key, totalSize, shardSize, shardLists, ct, etag, crc32c, opts, now)
+		if oldEtag.Len() > 0 && oldEtag != meta.etag {
+			_ = fs.Remove(self.StagedObjectPath(bucket, key, oldEtag))
+		}
+		.Ok(meta)
+	}
+
+	internal fun LoadMetaFromAnyDisk(self, bucket: String, key: String) -> ObjectMeta ! s3_core.S3Error {
+		var d: I64 = 0
+		for d < RS_TOTAL_SHARDS {
+			if let .Ok(raw) = fs.ReadText(self.MetaPath(d, bucket, key)) {
+				if let .Ok(meta) = DecodeObjectMetaJson(raw) {
+					return .Ok(meta)
+				}
+			}
+			d += 1
+		}
+		.Err(s3_core.S3Error.NoSuchKey(bucket, key))
+	}
+
+	/// Returns object metadata without reading shard payloads.
+	pub fun HeadObject(self, bucket: String, key: String) -> ObjectMeta ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		_ = try self.HeadBucket(bucket)
+		var guard = self.index.Read()
+		let cached: ?ObjectMeta = match guard.Get().objects.Get(bucket) {
+			.Some(m) => m.Get(key)
+			.None => .None
+		}
+		guard.Unlock()
+		match cached {
+			.Some(meta) => .Ok(meta)
+			.None => self.LoadMetaFromAnyDisk(bucket, key)
+		}
+	}
+
+	/// Reads `(bucket, key)` from `d0..d5`, verifying every shard's SHA-256 against bit-rot.
+	/// Automatically reconstructs up to 2 missing/corrupt shards via Reed-Solomon; when `autoHeal`
+	/// is `true`, atomically rewrites repaired shards and metadata back to disk.
+	pub fun GetObject(self, bucket: String, key: String, autoHeal: Bool) -> ObjectReadResult ! s3_core.S3Error {
+		try s3_core.ValidateBucketName(bucket)
+		try ValidateObjectKey(key)
+		_ = try self.HeadBucket(bucket)
+		let meta = try self.LoadMetaFromAnyDisk(bucket, key)
+
+		let shardSize = meta.shardSize
+		let shardLists = List[List[U8]].WithCapacity(RS_TOTAL_SHARDS)
+		let present = List[Bool].WithCapacity(RS_TOTAL_SHARDS)
+		var healthyCount: I64 = 0
+
+		var s: I64 = 0
+		for s < RS_TOTAL_SHARDS {
+			let sp = self.ShardPath(s, bucket, key)
+			var goodOpt: ?List[U8] = .None
+			if let .Ok(raw) = fs.ReadBytes(sp) {
+				if raw.Len() == shardSize && Sha256MatchesHex(raw.AsSlice(), meta.shardSha256[s]) {
+					goodOpt = .Some(raw)
+					healthyCount += 1
+				}
+			}
+			match goodOpt {
+				.Some(raw) => {
+					shardLists.Push(raw)
+					present.Push(true)
+				}
+				.None => {
+					let buf = List[U8].WithCapacity(shardSize)
+					storage.EnsureListLen(buf, shardSize)
+					shardLists.Push(buf)
+					present.Push(false)
+				}
+			}
+			s += 1
+		}
+
+		if healthyCount < RS_DATA_SHARDS {
+			let lost = RS_TOTAL_SHARDS - healthyCount
+			return .Err(s3_core.S3Error.Internal("unrecoverable erasure object " + bucket + "/" + key + ": " + lost.ToString() +
+				" shards missing or bit-rotted (max tolerable = 2)"))
+		}
+
+		var reconstructed = false
+		var healedShards: I64 = 0
+		if healthyCount < RS_TOTAL_SHARDS {
+			let shardSlices = List[Slice[U8]].WithCapacity(RS_TOTAL_SHARDS)
+			s = 0
+			for s < RS_TOTAL_SHARDS {
+				shardSlices.Push(shardLists[s].AsSlice())
+				s += 1
+			}
+			match self.encoder.Reconstruct(shardSlices.AsSlice(), present.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(s3_core.S3Error.Internal("RS reconstruct failed: " + e.ToString()))
+			}
+			// Verify every reconstructed shard matches its recorded SHA-256 digest!
+			s = 0
+			for s < RS_TOTAL_SHARDS {
+				if !Sha256MatchesHex(shardLists[s].AsSlice(), meta.shardSha256[s]) {
+					return .Err(s3_core.S3Error.Internal("post-reconstruction SHA-256 mismatch on shard d" + s.ToString()))
+				}
+				s += 1
+			}
+			reconstructed = true
+
+			if autoHeal {
+				let metaJson = EncodeObjectMetaJson(meta)
+				s = 0
+				for s < RS_TOTAL_SHARDS {
+					if !present[s] {
+						if AtomicWriteBytes(self.ShardPath(s, bucket, key), shardLists[s].AsSlice()).IsOk() {
+							_ = AtomicWriteText(self.MetaPath(s, bucket, key), metaJson)
+							healedShards += 1
+						}
+					}
+					s += 1
+				}
+			}
+		}
+
+		// Reassemble exact `meta.size` bytes from data shards d0..d3.
+		let out = List[U8].WithCapacity(meta.size)
+		var remaining = meta.size
+		s = 0
+		for s < RS_DATA_SHARDS && remaining > 0 {
+			let take = if remaining < shardSize {
+				remaining
+			} else {
+				shardSize
+			}
+			out.AppendSlice(shardLists[s].AsSlice()[0..take])
+			remaining -= take
+			s += 1
+		}
+
+		.Ok(ObjectReadResult{
+			meta: meta
+			data: out
+			reconstructed: reconstructed
+			healedShards: healedShards
+		})
+	}
+}

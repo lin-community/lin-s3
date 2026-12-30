@@ -1,0 +1,210 @@
+//! Web Console Argon2id + optional TOTP authentication, CSRF/session store,
+//! and CRC32C-protected append-only WAL audit logging for `IamManager`.
+
+import argon2
+import auth_extra
+import lin_s3.core as s3_core
+import std.crypto
+import std.json
+import std.time
+
+def IamManager {
+	// --- Console Argon2id + Optional TOTP Login & CSRF Session Management ---
+
+	/// Verifies console admin credentials (Argon2id password + optional TOTP code) and issues a session.
+	pub fun AuthenticateConsole(
+		self,
+		username: String,
+		password: String,
+		totpCode: String,
+		nowUnix: I64,
+	) -> ConsoleSession ! s3_core.S3Error {
+		var g = self.state.Read()
+		let rootUser = g.Get().rootAccessKey
+		let phc = g.Get().rootPasswordPhc
+		let totpEnabled = g.Get().totpEnabled
+		let totpSecret = g.Get().totpSecret
+		g.Unlock()
+
+		let userOk = crypto.ConstantTimeEq(username.Bytes(), rootUser.Bytes())
+		let passOk = match argon2.VerifyPassword(password, phc) {
+			.Ok(ok) => ok
+			.Err(_) => false
+		}
+		if !userOk || !passOk {
+			self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "invalid credentials")
+			return .Err(s3_core.S3Error.AccessDenied("invalid username or password"))
+		}
+		if totpEnabled {
+			let trimmedCode = totpCode.Trim()
+			let baseStep = nowUnix / 30
+			var matchedStep: I64 = -1
+			var delta: I64 = -1
+			for delta <= 1 {
+				let step = baseStep + delta
+				if step >= 0 &&
+						auth_extra.VerifyTotpAt(totpSecret.AsSlice(), trimmedCode, step * 30, 0, 30, 6, .Sha1) {
+					matchedStep = step
+					break
+				}
+				delta += 1
+			}
+			if matchedStep < 0 {
+				self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "invalid TOTP")
+				return .Err(s3_core.S3Error.AccessDenied("invalid TOTP code"))
+			}
+			var twg = self.state.Write()
+			let replayed = matchedStep <= twg.Get().lastTotpStep
+			if !replayed {
+				twg.Get().lastTotpStep = matchedStep
+			}
+			twg.Unlock()
+			if replayed {
+				self.RecordAudit(username, "ConsoleLogin", "/_console/login", "denied", "replayed TOTP")
+				return .Err(s3_core.S3Error.AccessDenied("TOTP code already used"))
+			}
+		}
+
+		let sid = try RandomHex(24)
+		let csrf = try RandomHex(16)
+		let sess = ConsoleSession{
+			sessionId: sid
+			username: rootUser
+			csrfToken: csrf
+			expiresAtUnix: nowUnix + CONSOLE_SESSION_TTL_SEC
+		}
+		var wg = self.state.Write()
+		// Prune expired console sessions and enforce MAX_CONSOLE_SESSIONS cap.
+		let expiredIds: List[String] = []
+		for k, s in wg.Get().sessions {
+			if s.expiresAtUnix <= nowUnix {
+				expiredIds.Push(k)
+			}
+		}
+		for ek in expiredIds {
+			_ = wg.Get().sessions.Delete(ek)
+		}
+		for wg.Get().sessions.Len() >= MAX_CONSOLE_SESSIONS {
+			var oldestKey = ""
+			var oldestExp: I64 = 9223372036854775807
+			for k, s in wg.Get().sessions {
+				if s.expiresAtUnix < oldestExp {
+					oldestExp = s.expiresAtUnix
+					oldestKey = k
+				}
+			}
+			if oldestKey.Len() == 0 {
+				break
+			}
+			_ = wg.Get().sessions.Delete(oldestKey)
+		}
+		wg.Get().sessions.Set(sid, sess)
+		wg.Unlock()
+		self.RecordAudit(rootUser, "ConsoleLogin", "/_console/login", "ok", "")
+		.Ok(sess)
+	}
+
+	/// Returns the current number of tracked console sessions.
+	pub fun ActiveSessionCount(self) -> I64 {
+		var g = self.state.Read()
+		let n = g.Get().sessions.Len()
+		g.Unlock()
+		n
+	}
+
+	/// Validates a console session cookie ID against TTL.
+	pub fun ValidateSession(self, sessionId: String, nowUnix: I64) -> ?ConsoleSession {
+		if sessionId.Len() == 0 {
+			return .None
+		}
+		var g = self.state.Read()
+		let opt = g.Get().sessions.Get(sessionId)
+		g.Unlock()
+		match opt {
+			.Some(s) => {
+				if nowUnix <= s.expiresAtUnix {
+					.Some(s)
+				} else {
+					self.LogoutSession(sessionId)
+					.None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	/// Validates a CSRF token in constant time against `session.csrfToken`.
+	pub fun VerifyCsrf(self, session: ConsoleSession, candidate: String) -> Bool {
+		candidate.Len() > 0 && crypto.ConstantTimeEq(candidate.Bytes(), session.csrfToken.Bytes())
+	}
+
+	/// Destroys a console session.
+	pub fun LogoutSession(self, sessionId: String) {
+		var g = self.state.Write()
+		_ = g.Get().sessions.Delete(sessionId)
+		g.Unlock()
+	}
+
+	// --- Append-Only WAL Audit Log ---
+
+	/// Appends an audit event to the CRC32C-protected WAL (`audit.wal`) and in-memory ring.
+	pub fun RecordAudit(self, actor: String, action: String, resource: String, outcome: String, detail: String) {
+		let now = time.SystemTime.Now().UnixSeconds()
+		let ev = AuditEvent{
+			timestampIso: s3_core.FormatIso8601Utc(now)
+			actor: actor
+			action: action
+			resource: resource
+			outcome: outcome
+			detail: detail
+		}
+		let m: Map[String, json.Value] = [:]
+		m.Set("ts", .Str(ev.timestampIso))
+		m.Set("actor", .Str(ev.actor))
+		m.Set("action", .Str(ev.action))
+		m.Set("resource", .Str(ev.resource))
+		m.Set("outcome", .Str(ev.outcome))
+		m.Set("detail", .Str(ev.detail))
+		let line = json.Value.Obj(m).Stringify()
+
+		if let .Some(wal) = self.auditWal {
+			_ = wal.Append(line.Bytes())
+		}
+
+		var g = self.state.Write()
+		let ring = g.Get().auditRing
+		if ring.Len() >= MAX_AUDIT_RING {
+			let trimmed = List[AuditEvent].WithCapacity(MAX_AUDIT_RING)
+			var i: I64 = 1
+			for i < ring.Len() {
+				trimmed.Push(ring[i])
+				i += 1
+			}
+			trimmed.Push(ev)
+			g.Get().auditRing = trimmed
+		} else {
+			ring.Push(ev)
+			g.Get().auditRing = ring
+		}
+		g.Unlock()
+	}
+
+	/// Returns up to `limit` most recent audit events (newest first).
+	pub fun RecentAuditEvents(self, limit: I64) -> List[AuditEvent] {
+		var g = self.state.Read()
+		let ring = g.Get().auditRing
+		let take = if limit <= 0 || limit > ring.Len() {
+			ring.Len()
+		} else {
+			limit
+		}
+		let out = List[AuditEvent].WithCapacity(take)
+		var idx = ring.Len() - 1
+		for idx >= 0 && out.Len() < take {
+			out.Push(ring[idx])
+			idx -= 1
+		}
+		g.Unlock()
+		out
+	}
+}

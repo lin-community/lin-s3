@@ -1,18 +1,15 @@
-//! High-performance S3 HTTP/1.1 ingress adapter powered by `lin-community/smart-http ^0.1.0`:
+//! High-performance S3 HTTP/1.1 ingress adapter powered by `lin-community/smart-http`:
 //! - Strict RFC 9112 request-smuggling defense (`HttpLimits`)
-//! - Bounded streaming request bodies (including S3 Multipart `UploadPart` chunks)
 //! - Unlimited keep-alive (`maxKeepAliveRequests = 0`) & coalesced pipelined batching
 //! - Zero-leak `RequestCtxPool` with explicit zeroization of SigV4 `Authorization` & session cookies
-//! - Native TLS 1.3 (+ optional mTLS) & GM/T 0024-2014 SM2 dual-certificate `tlcp ^0.1.4` listeners
+//! - Zero-copy `SendFile` / `SendFileRange` & vectored object GET handoff
 
-import core.atomic
 import lin_s3.api
 import lin_s3.core as s3_core
 import lin_s3.storage
 import lin_s3.tls as s3_tls
 import smart_http
 import std.http
-import std.net
 import std.strings
 import uuid
 
@@ -106,17 +103,128 @@ fun ContainsHeaderCtl(s: Slice[U8]) -> Bool {
 	false
 }
 
+@NoGC
+fun IngressAsciiEqLower(a: String, lowerB: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = lowerB.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ab.Len() {
+		var c = ab[i]
+		if c >= b'A' && c <= b'Z' {
+			c += 32u8
+		}
+		if c != bb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Returns a static lowercase literal for hot HTTP/S3 headers (0 heap allocations),
+/// or returns `name` unchanged when already lowercase.
+fun CanonicalLowerHeaderName(name: String) -> String {
+	match name.Len() {
+		4 => {
+			if IngressAsciiEqLower(name, "host") {
+				return "host"
+			}
+			if IngressAsciiEqLower(name, "etag") {
+				return "etag"
+			}
+		}
+		5 => {
+			if IngressAsciiEqLower(name, "range") {
+				return "range"
+			}
+		}
+		6 => {
+			if IngressAsciiEqLower(name, "cookie") {
+				return "cookie"
+			}
+			if IngressAsciiEqLower(name, "accept") {
+				return "accept"
+			}
+			if IngressAsciiEqLower(name, "expect") {
+				return "expect"
+			}
+		}
+		10 => {
+			if IngressAsciiEqLower(name, "connection") {
+				return "connection"
+			}
+			if IngressAsciiEqLower(name, "x-amz-date") {
+				return "x-amz-date"
+			}
+			if IngressAsciiEqLower(name, "user-agent") {
+				return "user-agent"
+			}
+		}
+		12 => {
+			if IngressAsciiEqLower(name, "content-type") {
+				return "content-type"
+			}
+		}
+		13 => {
+			if IngressAsciiEqLower(name, "authorization") {
+				return "authorization"
+			}
+			if IngressAsciiEqLower(name, "if-none-match") {
+				return "if-none-match"
+			}
+		}
+		14 => {
+			if IngressAsciiEqLower(name, "content-length") {
+				return "content-length"
+			}
+		}
+		15 => {
+			if IngressAsciiEqLower(name, "x-tls-client-cn") {
+				return "x-tls-client-cn"
+			}
+		}
+		17 => {
+			if IngressAsciiEqLower(name, "transfer-encoding") {
+				return "transfer-encoding"
+			}
+		}
+		20 => {
+			if IngressAsciiEqLower(name, "x-amz-content-sha256") {
+				return "x-amz-content-sha256"
+			}
+		}
+		_ => {}
+	}
+	let bs = name.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b >= b'A' && b <= b'Z' {
+			return name.ToAsciiLower()
+		}
+		i += 1
+	}
+	name
+}
+
 /// Converts a pooled `smart_http.RequestCtx` and its body bytes into an `std.http.Request`
 /// suitable for `S3Server.HandleRequestSecure`, preserving exact raw target for SigV4,
 /// stripping untrusted `x-tls-client-cn`, and stamping verified mTLS/TLCP `PeerSubject()`.
 pub fun RequestCtxToS3Request(ctx: smart_http.RequestCtx, bodyBytes: Slice[U8]) -> http.Request {
-	let headers: Map[String, String] = [:]
 	let rawHdrs = ctx.Headers()
+	let headers: Map[String, String] = [:]
+	var hasHost = false
 	var i: I64 = 0
 	for i < rawHdrs.Len() {
 		let h = rawHdrs[i]
-		let lk = h.name.ToAsciiLower()
+		let lk = CanonicalLowerHeaderName(h.name)
 		if lk != "x-tls-client-cn" {
+			if lk == "host" {
+				hasHost = true
+			}
 			if let .Some(prev) = headers.Get(lk) {
 				headers.Set(lk, prev + ", " + h.value)
 			} else {
@@ -125,18 +233,28 @@ pub fun RequestCtxToS3Request(ctx: smart_http.RequestCtx, bodyBytes: Slice[U8]) 
 		}
 		i += 1
 	}
-	if ctx.Host().Len() > 0 && headers.Get("host").IsNone() {
-		headers.Set("host", ctx.Host())
+	if !hasHost {
+		let hVal = ctx.Host()
+		if hVal.Len() > 0 {
+			headers.Set("host", hVal)
+		}
 	}
-	if ctx.IsTls() && ctx.PeerSubject().Len() > 0 && !ContainsHeaderCtl(ctx.PeerSubject().Bytes()) {
-		headers.Set("x-tls-client-cn", ctx.PeerSubject())
+	if ctx.IsTls() {
+		let peerSubj = ctx.PeerSubject()
+		if peerSubj.Len() > 0 && !ContainsHeaderCtl(peerSubj.Bytes()) {
+			headers.Set("x-tls-client-cn", peerSubj)
+		}
 	}
-	let target = if ctx.RawTarget().Len() > 0 {
-		ctx.RawTarget()
-	} else if ctx.RawQuery().Len() > 0 {
-		ctx.Path() + "?" + ctx.RawQuery()
+	let rawTarget = ctx.RawTarget()
+	let target = if rawTarget.Len() > 0 {
+		rawTarget
 	} else {
-		ctx.Path()
+		let rawQuery = ctx.RawQuery()
+		if rawQuery.Len() > 0 {
+			ctx.Path() + "?" + rawQuery
+		} else {
+			ctx.Path()
+		}
 	}
 	let bodyStr = if bodyBytes.Len() > 0 {
 		String.FromBytes(bodyBytes)
@@ -161,11 +279,10 @@ pub fun WriteS3ResponseToCtx(var ctx: smart_http.RequestCtx, resp: http.Response
 	}
 	ctx.SetStatus(resp.status)
 	for k, v in resp.headers {
-		let lk = k.ToAsciiLower()
-		if lk == "transfer-encoding" || lk == "connection" {
+		if IngressAsciiEqLower(k, "transfer-encoding") || IngressAsciiEqLower(k, "connection") {
 			continue
 		}
-		if lk == "content-length" && !isHead {
+		if !isHead && IngressAsciiEqLower(k, "content-length") {
 			continue
 		}
 		if !smart_http.IsSafeOutboundHeader(k, v) {
@@ -249,7 +366,7 @@ fun DispatchS3RequestToCtx(
 	var ctx: smart_http.RequestCtx,
 	sendFileThresholdBytes: I64,
 ) {
-	if req.method.ToAsciiUpper() == "GET" {
+	if req.method == "GET" || req.method.ToAsciiUpper() == "GET" {
 		let reqId = uuid.NewV7().ToString()
 		match s3.HandleGetObjectZeroCopy(req, sendFileThresholdBytes, reqId) {
 			.Ok(.Some(payload)) => {
@@ -287,293 +404,5 @@ def SmartS3Handler: smart_http.HttpHandler {
 	pub fun ServeHttp(self, var ctx: smart_http.RequestCtx) {
 		let req = RequestCtxToS3Request(ctx, ctx.Body())
 		DispatchS3RequestToCtx(self.s3, req, var ctx, self.sendFileThresholdBytes)
-	}
-}
-
-struct S3StreamSlot {
-	buf: List[U8]
-	totalBytes: I64
-	rejected413: Bool
-}
-
-/// Bounded streaming S3 body dispatcher (`smart_http.StreamBodyHandlerFn`) supporting
-/// incremental `PutObject` and Multipart `UploadPart` chunk ingestion within `maxBodyBytes`,
-/// with fail-closed `413 EntityTooLarge` rejection and explicit post-request buffer zeroization.
-pub struct S3StreamUploadDispatcher {
-	s3: api.S3Server
-	maxBodyBytes: I64
-	sendFileThresholdBytes: I64
-	slots: Mutex[Map[I64, ^S3StreamSlot]]
-	streamedChunks: ^atomic.I64
-	streamedBytes: ^atomic.I64
-}
-
-def S3StreamUploadDispatcher {
-	pub fun New(s3: api.S3Server, maxBodyBytes: I64) -> S3StreamUploadDispatcher {
-		S3StreamUploadDispatcher.NewWithSendFileThreshold(s3, maxBodyBytes, 65_536)
-	}
-
-	pub fun NewWithSendFileThreshold(
-		s3: api.S3Server,
-		maxBodyBytes: I64,
-		sendFileThresholdBytes: I64,
-	) -> S3StreamUploadDispatcher {
-		S3StreamUploadDispatcher{
-			s3: s3
-			maxBodyBytes: maxBodyBytes
-			sendFileThresholdBytes: sendFileThresholdBytes
-			slots: Mutex[Map[I64, ^S3StreamSlot]].New(Map[I64, ^S3StreamSlot].New())
-			streamedChunks: box atomic.I64.New(0)
-			streamedBytes: box atomic.I64.New(0)
-		}
-	}
-
-	/// Total bounded body chunks ingested across streaming S3 requests.
-	pub fun StreamedChunks(self) -> I64 {
-		(*self.streamedChunks).Load()
-	}
-
-	/// Total bounded body bytes ingested across streaming S3 requests.
-	pub fun StreamedBytes(self) -> I64 {
-		(*self.streamedBytes).Load()
-	}
-
-	/// Handles one incremental `smart_http.StreamBodyEvent` (`.Head`, `.Chunk`, or `.End`).
-	pub fun OnEvent(self, var ctx: smart_http.RequestCtx, ev: smart_http.StreamBodyEvent) {
-		let cid = ctx.CtxId()
-		match ev {
-			.Head => {
-				// Clean and zeroize any leftover slot for this pooled ctxId before starting.
-				self.slots.With { m =>
-					if let .Some(oldSlot) = (*m).Get(cid) {
-						_ = smart_http.ZeroizeBytes((*oldSlot).buf)
-						_ = (*m).Delete(cid)
-					}
-				}
-				let cl = ctx.ContentLength()
-				if cl > self.maxBodyBytes {
-					let err = s3_core.S3Error.New(413, "EntityTooLarge", "request body exceeds maxBodyBytes")
-					WriteS3ResponseToCtx(var ctx, api.ErrorXmlResponse(err, "s3-stream-head"))
-					ctx.SetKeepAlive(false)
-					return
-				}
-				let initCap = if cl > 0 && cl <= 65_536 {
-					cl
-				} else if cl > 65_536 {
-					65_536
-				} else {
-					0
-				}
-				let slot = box S3StreamSlot{
-					buf: List[U8].WithCapacity(initCap)
-					totalBytes: 0
-					rejected413: false
-				}
-				self.slots.With { m => (*m).Set(cid, slot) }
-			}
-			.Chunk(chunk) => {
-				if chunk.Len() == 0 {
-					return
-				}
-				let slotOpt = self.slots.With(m => (*m).Get(cid))
-				let slot = match slotOpt {
-					.Some(s) => s
-					.None => return
-				}
-				if (*slot).rejected413 {
-					return
-				}
-				if (*slot).totalBytes + chunk.Len() > self.maxBodyBytes {
-					(*slot).rejected413 = true
-					_ = smart_http.ZeroizeBytes((*slot).buf)
-					return
-				}
-				(*slot).buf.AppendSlice(chunk)
-				(*slot).totalBytes += chunk.Len()
-				_ = (*self.streamedChunks).FetchAdd(1)
-				_ = (*self.streamedBytes).FetchAdd(chunk.Len())
-			}
-			.End => {
-				let slotOpt = self.slots.With { m =>
-					let found = (*m).Get(cid)
-					_ = (*m).Delete(cid)
-					found
-				}
-				match slotOpt {
-					.Some(slot) => {
-						if (*slot).rejected413 {
-							_ = smart_http.ZeroizeBytes((*slot).buf)
-							let err = s3_core.S3Error.New(
-								413,
-								"EntityTooLarge",
-								"streamed request body exceeds maxBodyBytes",
-							)
-							WriteS3ResponseToCtx(var ctx, api.ErrorXmlResponse(err, "s3-stream-end"))
-							ctx.SetKeepAlive(false)
-							return
-						}
-						let req = RequestCtxToS3Request(ctx, (*slot).buf.AsSlice())
-						_ = smart_http.ZeroizeBytes((*slot).buf)
-						DispatchS3RequestToCtx(self.s3, req, var ctx, self.sendFileThresholdBytes)
-					}
-					.None => {
-						let req = RequestCtxToS3Request(ctx, ctx.Body())
-						DispatchS3RequestToCtx(self.s3, req, var ctx, self.sendFileThresholdBytes)
-					}
-				}
-			}
-		}
-	}
-
-	/// Returns this dispatcher as a `smart_http.StreamBodyHandlerFn`.
-	pub fun AsStreamHandler(self) -> smart_http.StreamBodyHandlerFn {
-		let d = self
-		(var ctx: smart_http.RequestCtx, ev: smart_http.StreamBodyEvent) => { d.OnEvent(var ctx, ev) }
-	}
-}
-
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-fun SplitListenAddr(listenAddr: String) -> struct(String, U16) ! s3_core.S3Error {
-	match net.SocketAddr.Parse(listenAddr) {
-		.Some(a) => .Ok(.(a.ip.ToString(), a.port))
-		.None => .Err(s3_core.S3Error.BadRequest("InvalidConfig", "invalid listenAddr: " + listenAddr))
-	}
-}
-
-/// High-performance `smart-http ^0.1.0` S3 server supporting plain HTTP/1.1,
-/// TLS 1.3 (+ optional mTLS), and GM/T 0024-2014 SM2 dual-certificate `tlcp ^0.1.4` modes.
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub struct SmartS3Server {
-	server: ^smart_http.SmartHttpServer
-	dispatcher: S3StreamUploadDispatcher
-	protocolMode: String
-}
-
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-def SmartS3Server {
-	/// Binds a plain HTTP/1.1 S3 listener backed by `smart-http` with bounded streaming body support.
-	pub fun BindHttp(s3: api.S3Server, listenAddr: String, cfg: S3IngressConfig) -> SmartS3Server ! s3_core.S3Error {
-		let .(host, port) = try SplitListenAddr(listenAddr)
-		let httpCfg = BuildS3HttpServerConfig(cfg)
-		let disp = S3StreamUploadDispatcher.NewWithSendFileThreshold(s3, cfg.maxBodyBytes, cfg.sendFileThresholdBytes)
-		let fallback = SmartS3Handler.NewWithSendFileThreshold(s3, cfg.sendFileThresholdBytes)
-		var srv = smart_http.SmartHttpServer
-			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { fallback.ServeHttp(var ctx) })
-			.WithStreamBodyHandler(disp.AsStreamHandler())
-		match srv.Listen(host, port) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(s3_core.S3Error.Internal("smart-http listen failed: " + e.ToString()))
-		}
-		.Ok(SmartS3Server{ server: box srv; dispatcher: disp; protocolMode: "http" })
-	}
-
-	/// Binds a TLS 1.3 (+ optional mTLS) S3 listener via `smart-http`'s `.WithTls(...)` adapter.
-	/// Fails closed if `tlsMgr` has no active validated TLS 1.3 config.
-	pub fun BindTls(
-		s3: api.S3Server,
-		tlsMgr: s3_tls.S3TlsManager,
-		listenAddr: String,
-		cfg: S3IngressConfig,
-	) -> SmartS3Server ! s3_core.S3Error {
-		let tlsCfg = match tlsMgr.ActiveTls13Config() {
-			.Some(c) => c
-			.None => return .Err(s3_core.S3Error.BadRequest(
-				"InvalidConfig",
-				"cannot bind SmartS3Server TLS without an active TLS 1.3 config",
-			))
-		}
-		let .(host, port) = try SplitListenAddr(listenAddr)
-		let httpCfg = BuildS3HttpServerConfig(cfg)
-		let disp = S3StreamUploadDispatcher.NewWithSendFileThreshold(s3, cfg.maxBodyBytes, cfg.sendFileThresholdBytes)
-		let fallback = SmartS3Handler.NewWithSendFileThreshold(s3, cfg.sendFileThresholdBytes)
-		var srv = smart_http.SmartHttpServer
-			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { fallback.ServeHttp(var ctx) })
-			.WithStreamBodyHandler(disp.AsStreamHandler())
-			.WithTls(tlsCfg)
-		match srv.Listen(host, port) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(s3_core.S3Error.Internal("smart-http TLS listen failed: " + e.ToString()))
-		}
-		.Ok(SmartS3Server{ server: box srv; dispatcher: disp; protocolMode: "tls1.3" })
-	}
-
-	/// Binds a GM/T 0024-2014 SM2 dual-certificate TLCP 1.1 S3 listener via `smart-http`'s `.WithTlcp(...)` adapter.
-	/// Fails closed if `tlsMgr` has no active validated TLCP dual-cert config.
-	pub fun BindTlcp(
-		s3: api.S3Server,
-		tlsMgr: s3_tls.S3TlsManager,
-		listenAddr: String,
-		cfg: S3IngressConfig,
-	) -> SmartS3Server ! s3_core.S3Error {
-		let tlcpCfg = match tlsMgr.ActiveTlcpConfig() {
-			.Some(c) => c
-			.None => return .Err(s3_core.S3Error.BadRequest(
-				"InvalidConfig",
-				"cannot bind SmartS3Server TLCP without an active TLCP dual-cert config",
-			))
-		}
-		let .(host, port) = try SplitListenAddr(listenAddr)
-		let httpCfg = BuildS3HttpServerConfig(cfg)
-		let disp = S3StreamUploadDispatcher.NewWithSendFileThreshold(s3, cfg.maxBodyBytes, cfg.sendFileThresholdBytes)
-		let fallback = SmartS3Handler.NewWithSendFileThreshold(s3, cfg.sendFileThresholdBytes)
-		var srv = smart_http.SmartHttpServer
-			.New(httpCfg, (var ctx: smart_http.RequestCtx) => { fallback.ServeHttp(var ctx) })
-			.WithStreamBodyHandler(disp.AsStreamHandler())
-			.WithTlcp(tlcpCfg)
-		match srv.Listen(host, port) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(s3_core.S3Error.Internal("smart-http TLCP listen failed: " + e.ToString()))
-		}
-		.Ok(SmartS3Server{ server: box srv; dispatcher: disp; protocolMode: "tlcp1.1" })
-	}
-
-	/// Starts accepting connections in the background.
-	pub fun Start(self) -> Unit ! s3_core.S3Error {
-		match (*self.server).Start() {
-			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(s3_core.S3Error.Internal("smart-http start failed: " + e.ToString()))
-		}
-	}
-
-	/// Serves connections synchronously until `Shutdown()` is called.
-	pub fun Serve(self) -> Unit ! s3_core.S3Error {
-		match (*self.server).Serve() {
-			.Ok(_) => .Ok(.())
-			.Err(e) => .Err(s3_core.S3Error.Internal("smart-http serve failed: " + e.ToString()))
-		}
-	}
-
-	/// Gracefully shuts down the `smart-http` listener.
-	pub fun Shutdown(self) {
-		(*self.server).Shutdown()
-	}
-
-	/// Returns the actual bound TCP port.
-	pub fun Port(self) -> U16 {
-		(*self.server).BoundPort()
-	}
-
-	/// Returns the active transport mode (`"http"`, `"tls1.3"`, or `"tlcp1.1"`).
-	pub fun ProtocolMode(self) -> String {
-		self.protocolMode
-	}
-
-	/// Returns the underlying `smart-http` `RequestCtxPool` reuse & zeroization telemetry.
-	pub fun PoolStats(self) -> smart_http.PoolStatsSnapshot {
-		(*self.server).PoolStats()
-	}
-
-	/// Returns combined ingress, pool zeroization, and bounded streaming upload statistics.
-	pub fun Stats(self) -> S3IngressStats {
-		let ps = (*self.server).PoolStats()
-		S3IngressStats{
-			activeConnections: (*self.server).ActiveConnections()
-			poolAcquired: ps.acquired
-			poolReleased: ps.released
-			poolReused: ps.reused
-			totalZeroizedBytes: ps.totalZeroizedBytes
-			streamedChunks: self.dispatcher.StreamedChunks()
-			streamedBytes: self.dispatcher.StreamedBytes()
-		}
 	}
 }

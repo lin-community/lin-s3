@@ -1,0 +1,352 @@
+//! RFC 7233 HTTP byte range parsing, AWS S3 XML response codecs (via `xml.XmlWriter`),
+//! HTTP response builders, and fail-closed path/header helpers.
+
+import lin_s3.auth
+import lin_s3.core as s3_core
+import lin_s3.storage
+import std.http
+import std.strings
+import xml
+
+// --- RFC 7233 Byte Range Parser ---
+
+/// Parsed inclusive byte range `[start, end]` within an object of length `totalSize`.
+pub struct ByteRange {
+	pub start: I64
+	pub end: I64
+}
+
+/// Parses an HTTP `Range: bytes=...` header against `totalSize`, returning `416 InvalidRange` if invalid.
+pub fun ParseHttpByteRange(rangeHeader: String, totalSize: I64) -> ByteRange ! s3_core.S3Error {
+	let h = rangeHeader.Trim()
+	if !h.StartsWith("bytes=") {
+		return .Err(s3_core.S3Error.InvalidRange("unsupported range unit"))
+	}
+	let spec = h.Slice(6, h.Len()).Trim()
+	if spec.Len() == 0 || spec.Contains(",") {
+		return .Err(s3_core.S3Error.InvalidRange("multi-range or empty range is not supported"))
+	}
+	if totalSize <= 0 {
+		return .Err(s3_core.S3Error.InvalidRange("range cannot be satisfied for empty object"))
+	}
+	var dashIdx: I64 = -1
+	var i: I64 = 0
+	for i < spec.Len() {
+		if spec.ByteAt(i) == b'-' {
+			dashIdx = i
+			break
+		}
+		i += 1
+	}
+	if dashIdx < 0 {
+		return .Err(s3_core.S3Error.InvalidRange("malformed byte range"))
+	}
+	let left = spec.Slice(0, dashIdx).Trim()
+	let right = spec.Slice(dashIdx + 1, spec.Len()).Trim()
+
+	if left.Len() == 0 {
+		// Suffix range: bytes=-N
+		if right.Len() == 0 {
+			return .Err(s3_core.S3Error.InvalidRange("empty suffix range"))
+		}
+		let suffix = s3_core.ParseFixedDigits(right, 0, right.Len()) ?? -1
+		if suffix <= 0 {
+			return .Err(s3_core.S3Error.InvalidRange("invalid suffix length"))
+		}
+		let start = if suffix >= totalSize {
+			0
+		} else {
+			totalSize - suffix
+		}
+		return .Ok(ByteRange{ start: start; end: totalSize - 1 })
+	}
+
+	let start = s3_core.ParseFixedDigits(left, 0, left.Len()) ?? -1
+	if start < 0 || start >= totalSize {
+		return .Err(s3_core.S3Error.InvalidRange("range start exceeds object size"))
+	}
+	if right.Len() == 0 {
+		return .Ok(ByteRange{ start: start; end: totalSize - 1 })
+	}
+	let rawEnd = s3_core.ParseFixedDigits(right, 0, right.Len()) ?? -1
+	if rawEnd < start {
+		return .Err(s3_core.S3Error.InvalidRange("range end precedes range start"))
+	}
+	let clampedEnd = if rawEnd >= totalSize {
+		totalSize - 1
+	} else {
+		rawEnd
+	}
+	.Ok(ByteRange{ start: start; end: clampedEnd })
+}
+
+// --- Strict XML Response Builders (100% via `xml.XmlWriter`) ---
+
+fun XmlTag(var w: xml.XmlWriter, name: String, text: String) {
+	_ = w.StartElementNoAttrs(name)
+	_ = w.WriteText(text)
+	_ = w.EndElement()
+}
+
+/// Renders AWS S3 `<ListAllMyBucketsResult>` XML strictly via `xml.XmlWriter`.
+pub fun RenderListBucketsXml(buckets: List[storage.BucketMeta]) -> String {
+	var w = xml.XmlWriter.New()
+	_ = w.WriteXmlDecl()
+	_ = w.StartElement(
+		"ListAllMyBucketsResult",
+		[xml.XmlAttribute{ name: "xmlns"; value: "http://s3.amazonaws.com/doc/2006-03-01/" }],
+	)
+	_ = w.StartElementNoAttrs("Owner")
+	XmlTag(var w, "ID", "lin-s3")
+	XmlTag(var w, "DisplayName", "lin-s3")
+	_ = w.EndElement()
+	_ = w.StartElementNoAttrs("Buckets")
+	for b in buckets {
+		_ = w.StartElementNoAttrs("Bucket")
+		XmlTag(var w, "Name", b.name)
+		XmlTag(var w, "CreationDate", b.createdAtIso)
+		_ = w.EndElement()
+	}
+	_ = w.EndElement()
+	_ = w.EndElement()
+	w.Finish() ?? ""
+}
+
+/// Renders AWS S3 `<ListBucketResult>` (`ListObjectsV2`) XML strictly via `xml.XmlWriter`.
+pub fun RenderListObjectsV2Xml(res: storage.ListObjectsResult) -> String {
+	var w = xml.XmlWriter.New()
+	_ = w.WriteXmlDecl()
+	_ = w.StartElement(
+		"ListBucketResult",
+		[xml.XmlAttribute{ name: "xmlns"; value: "http://s3.amazonaws.com/doc/2006-03-01/" }],
+	)
+	XmlTag(var w, "Name", res.bucket)
+	XmlTag(var w, "Prefix", res.prefix)
+	if res.delimiter.Len() > 0 {
+		XmlTag(var w, "Delimiter", res.delimiter)
+	}
+	XmlTag(var w, "KeyCount", (res.contents.Len() + res.commonPrefixes.Len()).ToString())
+	XmlTag(var w, "MaxKeys", res.maxKeys.ToString())
+	XmlTag(var w, "IsTruncated", if res.isTruncated { "true" } else { "false" })
+	if res.isTruncated && res.nextContinuationToken.Len() > 0 {
+		XmlTag(var w, "NextContinuationToken", res.nextContinuationToken)
+	}
+	for obj in res.contents {
+		_ = w.StartElementNoAttrs("Contents")
+		XmlTag(var w, "Key", obj.key)
+		XmlTag(var w, "LastModified", obj.lastModifiedIso)
+		XmlTag(var w, "ETag", obj.etag)
+		XmlTag(var w, "Size", obj.size.ToString())
+		XmlTag(var w, "StorageClass", "STANDARD")
+		_ = w.EndElement()
+	}
+	for cp in res.commonPrefixes {
+		_ = w.StartElementNoAttrs("CommonPrefixes")
+		XmlTag(var w, "Prefix", cp)
+		_ = w.EndElement()
+	}
+	_ = w.EndElement()
+	w.Finish() ?? ""
+}
+
+/// Renders `<InitiateMultipartUploadResult>` XML strictly via `xml.XmlWriter`.
+pub fun RenderInitiateMultipartXml(bucket: String, key: String, uploadId: String) -> String {
+	var w = xml.XmlWriter.New()
+	_ = w.WriteXmlDecl()
+	_ = w.StartElement(
+		"InitiateMultipartUploadResult",
+		[xml.XmlAttribute{ name: "xmlns"; value: "http://s3.amazonaws.com/doc/2006-03-01/" }],
+	)
+	XmlTag(var w, "Bucket", bucket)
+	XmlTag(var w, "Key", key)
+	XmlTag(var w, "UploadId", uploadId)
+	_ = w.EndElement()
+	w.Finish() ?? ""
+}
+
+/// Renders `<CompleteMultipartUploadResult>` XML strictly via `xml.XmlWriter`.
+pub fun RenderCompleteMultipartXml(bucket: String, key: String, etag: String) -> String {
+	var w = xml.XmlWriter.New()
+	_ = w.WriteXmlDecl()
+	_ = w.StartElement(
+		"CompleteMultipartUploadResult",
+		[xml.XmlAttribute{ name: "xmlns"; value: "http://s3.amazonaws.com/doc/2006-03-01/" }],
+	)
+	XmlTag(var w, "Location", "/" + bucket + "/" + key)
+	XmlTag(var w, "Bucket", bucket)
+	XmlTag(var w, "Key", key)
+	XmlTag(var w, "ETag", etag)
+	_ = w.EndElement()
+	w.Finish() ?? ""
+}
+
+// --- HTTP Response & Request Helpers ---
+
+fun XmlResponse(status: I64, body: String, requestId: String) -> http.Response {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Content-Type", "application/xml; charset=utf-8")
+	hdrs.Set("x-amz-request-id", requestId)
+	hdrs.Set("Server", "lin-s3/0.3.3")
+	http.Response{
+		status: status
+		statusText: s3_core.ReasonText(status)
+		headers: hdrs
+		body: body
+	}
+}
+
+pub fun ErrorXmlResponse(err: s3_core.S3Error, requestId: String) -> http.Response {
+	XmlResponse(err.status, err.ToXml(requestId), requestId)
+}
+
+fun EmptyResponse(status: I64, requestId: String) -> http.Response {
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("x-amz-request-id", requestId)
+	hdrs.Set("Server", "lin-s3/0.3.3")
+	http.Response{
+		status: status
+		statusText: s3_core.ReasonText(status)
+		headers: hdrs
+		body: ""
+	}
+}
+
+@NoGC
+fun AsciiStartsWithLower(s: String, lowerPrefix: String) -> Bool {
+	let sb = s.Bytes()
+	let pb = lowerPrefix.Bytes()
+	if sb.Len() < pb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < pb.Len() {
+		var c = sb[i]
+		if c >= b'A' && c <= b'Z' {
+			c += 32u8
+		}
+		if c != pb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun ParsePutOptionsFromHeaders(headers: Map[String, String]) -> storage.PutObjectOptions ! s3_core.S3Error {
+	let ct = auth.LookupHeaderCI(headers, "content-type") ?? ""
+	let customMeta: Map[String, String] = [:]
+	for k, v in headers {
+		if k.Len() > 11 && AsciiStartsWithLower(k, "x-amz-meta-") {
+			customMeta.Set(k.Slice(11, k.Len()).ToAsciiLower(), v.Trim())
+		}
+	}
+	let lockMode = (auth.LookupHeaderCI(headers, "x-amz-object-lock-mode") ?? "")
+		.Trim()
+		.ToAsciiUpper()
+	let retainIso = (auth.LookupHeaderCI(headers, "x-amz-object-lock-retain-until-date") ?? "").Trim()
+	var retainUnix: I64 = 0
+	if lockMode.Len() > 0 || retainIso.Len() > 0 {
+		if lockMode != "GOVERNANCE" && lockMode != "COMPLIANCE" {
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "x-amz-object-lock-mode must be GOVERNANCE or COMPLIANCE"))
+		}
+		if retainIso.Len() == 0 {
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "x-amz-object-lock-retain-until-date is required"))
+		}
+		retainUnix = try auth.ParseIso8601Utc(retainIso)
+	}
+	.Ok(storage.PutObjectOptions{
+		contentType: ct
+		customMeta: customMeta
+		retainUntilUnix: retainUnix
+		lockMode: lockMode
+	})
+}
+
+@NoGC
+fun HasForbiddenEncodedByte(rawPath: String) -> Bool {
+	let bs = rawPath.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i + 2 < n {
+		if bs[i] == b'%' {
+			let b1 = bs[i + 1]
+			let b2 = bs[i + 2]
+			if b1 == b'0' && b2 == b'0' {
+				return true
+			}
+			if b1 == b'5' && (b2 == b'c' || b2 == b'C') {
+				return true
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+fun SplitBucketAndKey(rawPath: String) -> struct(String, String) ! s3_core.S3Error {
+	// Reject raw NUL, backslash, or encoded NUL/backslash before percent-decoding.
+	if HasForbiddenEncodedByte(rawPath) {
+		return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "path contains forbidden encoded NUL or backslash"))
+	}
+	let decoded = auth.PercentDecode(rawPath, false)
+	let dBytes = decoded.Bytes()
+	let dLen = dBytes.Len()
+	var di: I64 = 0
+	for di < dLen {
+		let b = dBytes[di]
+		if b == 0u8 || b < 32u8 || b == 127u8 || b == b'\\' {
+			return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "path contains forbidden control, NUL, or backslash byte"))
+		}
+		di += 1
+	}
+	if dLen == 0 || (dLen == 1 && dBytes[0] == b'/') {
+		return .Ok(.("", ""))
+	}
+	let trimmed = if dBytes[0] == b'/' {
+		decoded.Slice(1, dLen)
+	} else {
+		decoded
+	}
+	let tBytes = trimmed.Bytes()
+	let tLen = tBytes.Len()
+	if tLen == 0 {
+		return .Ok(.("", ""))
+	}
+	// Fail closed on any "." or ".." path traversal segment across both bucket and key in one pass.
+	var firstSlash: I64 = -1
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= tLen {
+		if i == tLen || tBytes[i] == b'/' {
+			if i < tLen && firstSlash < 0 {
+				firstSlash = i
+			}
+			let segLen = i - segStart
+			if (segLen == 1 && tBytes[segStart] == b'.') ||
+					(segLen == 2 && tBytes[segStart] == b'.' && tBytes[segStart + 1] == b'.') {
+				return .Err(s3_core.S3Error.BadRequest("InvalidArgument", "path traversal segment rejected"))
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if firstSlash < 0 {
+		return .Ok(.(trimmed, ""))
+	}
+	.Ok(.(trimmed.Slice(0, firstSlash), trimmed.Slice(firstSlash + 1, tLen)))
+}
+
+fun IfNoneMatchMatches(headerVal: String, etag: String) -> Bool {
+	let h = headerVal.Trim()
+	if h == "*" {
+		return true
+	}
+	let normEtag = storage.NormalizeEtagToken(etag)
+	let parts = auth.SplitByChar(h, b',')
+	for p in parts {
+		if storage.NormalizeEtagToken(p) == normEtag {
+			return true
+		}
+	}
+	false
+}

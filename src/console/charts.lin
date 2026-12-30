@@ -1,0 +1,196 @@
+//! Zero-CDN inline vector SVG icons and Reed-Solomon / throughput charts for `/_console/*`
+//! built with `svg ^0.1.0`, `icons ^0.1.0`, and `chart ^0.2.1`.
+
+import chart
+import icons
+import lin_s3.auth
+import lin_s3.storage
+import std.strings
+import svg
+
+/// Live S3 throughput and healing telemetry snapshot passed into the `/_console` Overview charts.
+pub struct ConsoleTelemetry {
+	pub requestsTotal: F64 = 0.0
+	pub bytesWrittenTotal: F64 = 0.0
+	pub bytesReadTotal: F64 = 0.0
+	pub healsTotal: F64 = 0.0
+}
+
+/// Dependency bundle passed by `S3Server` to the `/_console/*` Web Console (acyclic boundary).
+pub struct ConsoleContext {
+	pub store: storage.ErasureStore
+	pub iam: auth.IamManager
+	pub region: String
+	pub onHeal: (I64) -> Unit
+	pub onRefresh: () -> Unit
+	pub telemetry: ConsoleTelemetry = ConsoleTelemetry{}
+}
+
+/// Strictly sanitizes inline SVG markup via `lin-community/svg` (`svg.SanitizeSvg`),
+/// stripping `<script>`, `<foreignObject>`, `on*` handlers, and unsafe/external URLs.
+pub fun SanitizeConsoleSvg(rawSvg: String) -> String {
+	match svg.SanitizeSvg(rawSvg) {
+		.Ok(clean) => clean
+		.Err(_) => ""
+	}
+}
+
+/// Renders a crisp inline geometric vector icon from `lin-community/icons` (`DefaultIconSet`)
+/// and passes it through `svg.SanitizeSvg` for defense-in-depth XSS/SSRF safety.
+pub fun RenderConsoleIconSvg(name: String, size: I64, color: String) -> String {
+	let iconSet = icons.DefaultIconSet.New()
+	match iconSet.ToSvg(name, size, color, 1.75) {
+		.Some(raw) => SanitizeConsoleSvg(raw)
+		.None => ""
+	}
+}
+
+/// Renders a sanitized geometric `lin-s3` brand mark SVG.
+fun RenderConsoleBrandSvg(accent: String) -> String {
+	let safeAccent = icons.EscapeSvgAttr(accent)
+	let sb = StringBuilder.WithCapacity(260)
+	sb.Append(#"<svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 26 26" fill="none">"#)
+	sb.Append(#"<rect x="2" y="2" width="22" height="22" rx="6" stroke=""#)
+	sb.Append(safeAccent)
+	sb.Append(#"" stroke-width="1.75"/><path d="M7 9h12M7 13h12M7 17h8" stroke=""#)
+	sb.Append(safeAccent)
+	sb.Append(#"" stroke-width="2" stroke-linecap="round"/></svg>"#)
+	SanitizeConsoleSvg(sb.Build())
+}
+
+/// Renders a zero-CDN inline vector SVG chart visualizing `d0..d5` Reed-Solomon `k=4, m=2`
+/// disk health (Data shards `d0..d3` vs Parity shards `d4..d5`) via `chart ^0.2.1`.
+pub fun RenderDiskHealthChartSvg(disks: List[storage.DiskStatus]) -> String {
+	let cap = if disks.Len() > 0 { disks.Len() } else { 1 }
+	let labels = List[String].WithCapacity(cap)
+	let dataShardVals = List[F64].WithCapacity(cap)
+	let parityShardVals = List[F64].WithCapacity(cap)
+	var i: I64 = 0
+	for i < disks.Len() {
+		let d = disks[i]
+		let onlineVal = if d.online { 1.0 } else { 0.0 }
+		labels.Push(d.diskId)
+		if i < storage.RS_DATA_SHARDS {
+			dataShardVals.Push(onlineVal)
+			parityShardVals.Push(0.0)
+		} else {
+			dataShardVals.Push(0.0)
+			parityShardVals.Push(onlineVal)
+		}
+		i += 1
+	}
+	if labels.Len() == 0 {
+		labels.Push("d0")
+		dataShardVals.Push(0.0)
+		parityShardVals.Push(0.0)
+	}
+	let spec = chart.ChartSpec{
+		kind: .StackedBar
+		title: "RS(4+2) Disk Health (d0..d5)"
+		subtitle: "4 Data Shards + 2 Parity Shards (1 = Online, 0 = Offline)"
+		yLabel: "Online"
+		labels: labels
+		series: [
+			chart.Series{ name: "Data Shards (k=4)"; values: dataShardVals; color: "#0EA5E9" },
+			chart.Series{
+				name: "Parity Shards (m=2)"
+				values: parityShardVals
+				color: "#10B981"
+			},
+		]
+		width: 500
+		height: 230
+		theme: .LinCyan
+		showLegend: true
+		showGrid: true
+		responsive: true
+	}
+	match chart.RenderSvg(spec) {
+		.Ok(out) => out
+		.Err(_) => ""
+	}
+}
+
+/// Renders a zero-CDN inline vector SVG chart summarizing erasure fault tolerance and inventory.
+pub fun RenderErasureResilienceChartSvg(disks: List[storage.DiskStatus], buckets: I64, objects: I64) -> String {
+	var onlineData: I64 = 0
+	var onlineParity: I64 = 0
+	var i: I64 = 0
+	for i < disks.Len() {
+		if disks[i].online {
+			if i < storage.RS_DATA_SHARDS {
+				onlineData += 1
+			} else {
+				onlineParity += 1
+			}
+		}
+		i += 1
+	}
+	let totalOnline = onlineData + onlineParity
+	let faultBudget = if totalOnline > storage.RS_DATA_SHARDS {
+		totalOnline - storage.RS_DATA_SHARDS
+	} else {
+		0
+	}
+	let spec = chart.ChartSpec{
+		kind: .Bar
+		title: "Erasure Coding & Inventory"
+		subtitle: "Reed-Solomon k=4, m=2 Quorum & Stored Entities"
+		yLabel: "Count"
+		labels: ["Online Data", "Online Parity", "Fault Budget", "Buckets", "Objects"]
+		series: [
+			chart.Series{
+				name: "Cluster State"
+				values: [
+					onlineData as F64, onlineParity as F64, faultBudget as F64, buckets as F64,
+					objects as F64,
+				]
+				color: "#06B6D4"
+			},
+		]
+		width: 500
+		height: 230
+		theme: .LinCyan
+		showLegend: false
+		showGrid: true
+		responsive: true
+	}
+	match chart.RenderSvg(spec) {
+		.Ok(out) => out
+		.Err(_) => ""
+	}
+}
+
+/// Renders a zero-CDN inline vector SVG chart visualizing S3 request throughput,
+/// read/write I/O volume (KiB), and Reed-Solomon shard healing counters via `chart ^0.2.1`.
+pub fun RenderThroughputChartSvg(telemetry: ConsoleTelemetry, logicalBytes: I64) -> String {
+	let writtenKiB = telemetry.bytesWrittenTotal / 1024.0
+	let readKiB = telemetry.bytesReadTotal / 1024.0
+	let logicalKiB = logicalBytes as F64 / 1024.0
+	let spec = chart.ChartSpec{
+		kind: .Bar
+		title: "S3 Throughput & Self-Heal Telemetry"
+		subtitle: "Requests, Written/Read KiB, Stored KiB & Healed Shards"
+		yLabel: "Value"
+		labels: ["Requests", "Written KiB", "Read KiB", "Stored KiB", "Healed Shards"]
+		series: [
+			chart.Series{
+				name: "Live Telemetry"
+				values: [
+					telemetry.requestsTotal, writtenKiB, readKiB, logicalKiB, telemetry.healsTotal,
+				]
+				color: "#6366F1"
+			},
+		]
+		width: 500
+		height: 230
+		theme: .LinCyan
+		showLegend: false
+		showGrid: true
+		responsive: true
+	}
+	match chart.RenderSvg(spec) {
+		.Ok(out) => out
+		.Err(_) => ""
+	}
+}

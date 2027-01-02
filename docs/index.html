@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lin-S3 0.3.10 · Pure-Lin S3-Compatible Object Storage for Lin Programming Language</title>
+  <meta name="description" content="Lin-S3 0.3.10 for the Lin Programming Language (Lin Lang): 100% pure-Lin S3-compatible object storage daemon powered by smart-http L7 ingress, k=4, m=2 Reed-Solomon erasure coding (4.58 GB/s, 0 B alloc), bit-rot self-healing, AWS SigV4 + Presigned URLs, WORM Object Lock, TLS 1.3 (+mTLS), GM/T 0024 TLCP 1.1, encrypted WAL IAM, and zero-CDN Web Console.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-s3/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-s3/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-s3/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-s3/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Lin-S3 · Lin Programming Language">
+  <meta property="og:title" content="Lin-S3 0.3.10 · Pure-Lin S3 Object Storage for Lin Lang">
+  <meta property="og:description" content="RS(4+2) Reed-Solomon erasure coding (4.58 GB/s, 0 B alloc), smart-http RFC 9112 L7 ingress (5.9 us), AWS SigV4 (8.5 us), WORM Object Lock, TLS 1.3 + GM TLCP 1.1, and 49.05 MiB peak RSS under live soak.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-s3/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-s3/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Lin-S3 0.3.10 · Pure-Lin S3 Object Storage for Lin Programming Language">
+  <meta name="twitter:description" content="100% pure-Lin S3-compatible object storage with RS(4+2) bit-rot self-healing, AWS SigV4, WORM Lock, TLS 1.3 + GM TLCP 1.1, and zero-CDN Web Console.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-s3/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Lin-S3",
+    "alternateName": "lin-s3 for Lin Programming Language",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.3.10",
+    "codeRepository": "https://github.com/lin-community/lin-s3",
+    "url": "https://lin-community.github.io/lin-s3/",
+    "description": "Production-grade 100% pure-Lin S3-compatible object storage daemon for the Lin Programming Language with RS(4+2) Reed-Solomon erasure coding, smart-http L7 ingress, AWS SigV4, WORM Object Lock, TLS 1.3 (+mTLS), GM/T 0024 TLCP 1.1, encrypted WAL IAM, and zero-CDN Web Admin Console."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const qTheme = new URLSearchParams(location.search).get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7Zm-9 5 9 5 9-5m-9 5v10"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6C10 4.5 6 4 2 5v14c4-1 8-.5 10 1 2-1.5 6-2 10-1V5c-4-1-8-.5-10 1Zm0 0v14"/></symbol>
+  </svg>
+
+  <a class="skip" href="#workbench">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/logo.svg" width="30" height="30" alt="">
+        <span class="brand-word">Lin-S3</span>
+        <span class="brand-ver">v0.3.10</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#workbench">RS &amp; Deploy</a>
+        <a href="#capabilities">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/minio-ceph-garage/">vs MinIO &amp; Ceph</a>
+        <a href="guides/erasure-and-sigv4/">Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/" aria-label="切换到简体中文">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn github-btn" href="https://github.com/lin-community/lin-s3" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+        <div class="hero-rail"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill pill-pure">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.3.10 &middot; 100% Pure Lin &middot; Zero External CDN</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+
+          <h1 id="heroTitle">Pure-Lin S3 object storage built to self-heal.</h1>
+
+          <p class="hero-lead">
+            <strong>Lin-S3</strong> is a production-grade S3-compatible object storage daemon for the <strong>Lin Programming Language</strong>: <code>smart-http ^0.2.0</code> RFC 9112 L7 ingress, <code>k=4, m=2</code> Reed-Solomon erasure coding with SHA-256 bit-rot auto-healing, AWS SigV4 + Presigned URLs, WORM Object Lock, TLS 1.3 (+mTLS) &amp; GM/T 0024 SM2 dual-cert TLCP 1.1, AES-256-GCM WAL IAM, and an embedded zero-CDN Web Console.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn primary" href="#workbench">
+              <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+              <span>RS(4+2) &amp; Deploy Builder</span>
+            </a>
+            <a class="btn secondary-lg" href="guides/erasure-and-sigv4/">
+              <svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg>
+              <span>Erasure &amp; SigV4 Guide</span>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/lin-s3" aria-label="Copy install command">
+              <span class="prompt">$</span>
+              <code>lin add lin-community/lin-s3</code>
+              <span class="cmd-copy-state" aria-hidden="true">
+                <svg class="icon icon-copy"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick"><use href="#i-tick"></use></svg>
+              </span>
+            </button>
+          </div>
+
+          <div class="kpi-strip" aria-label="Verified v0.3.10 metrics">
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-cyan">4.58 GB/s</strong>
+              <span class="kpi-label">RS(4+2) + CRC32C · 0 B alloc</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-teal">5.9 &mu;s</strong>
+              <span class="kpi-label">smart-http Ingress + Zeroize</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-emerald">8.5 &mu;s</strong>
+              <span class="kpi-label">AWS SigV4 Sign &amp; Verify</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-amber">49.05 MiB</strong>
+              <span class="kpi-label">Peak RSS · 76,284-req Soak</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-preview">
+          <div class="code-window hero-code-card">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <div class="window-tabs" role="tablist" aria-label="Quickstart examples">
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="tls">TLS 1.3 + mTLS</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="tlcp">GM TLCP 1.1</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="http">Plain HTTP</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="toml">lin.toml</button>
+              </div>
+              <button class="copy-btn" id="heroCopyBtn" type="button">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span data-copy-label>Copy</span>
+              </button>
+            </div>
+            <pre class="code-body" data-hero-panel="tls" data-foot="SmartS3Server.BindTls · AES-256-GCM iam.wal"><code>export LIN_S3_ROOT_USER=adminroot
+export LIN_S3_ROOT_PASSWORD="StrongProductionPassword!2026"
+export LIN_S3_IAM_WAL_KEY="IndependentMasterKeyForIamWal!2026"
+
+lin run ./cmd/lin-s3 -- \
+  --listen 0.0.0.0:9443 \
+  --data-dir ./data \
+  --mode prod \
+  --tls-cert ./certs/server.pem \
+  --tls-key ./certs/server-key.pem \
+  --tls-client-ca ./certs/client-ca.pem \
+  --tls-require-client-auth</code></pre>
+            <pre class="code-body" data-hero-panel="tlcp" data-foot="GM/T 0024 Dual-Cert · ECC_SM4_GCM_SM3 / CBC_SM3" hidden><code># Dual-stack TLS 1.3 (:9443) + GM/T 0024 TLCP 1.1 (:9444)
+# SM2 keys expect 32 raw scalar bytes; certs accept DER or PEM.
+lin run ./cmd/lin-s3 -- \
+  --listen 0.0.0.0:9443 \
+  --tlcp-listen 0.0.0.0:9444 \
+  --tls-cert ./certs/server.pem \
+  --tls-key ./certs/server-key.pem \
+  --tlcp-sign-cert ./gm/sign.der \
+  --tlcp-sign-key ./gm/sign.key \
+  --tlcp-enc-cert ./gm/enc.der \
+  --tlcp-enc-key ./gm/enc.key</code></pre>
+            <pre class="code-body" data-hero-panel="http" data-foot="SmartS3Server.BindHttp · RFC 9112 anti-smuggling" hidden><code>export LIN_S3_ROOT_USER=adminroot
+export LIN_S3_ROOT_PASSWORD="StrongProductionPassword!2026"
+
+lin run ./cmd/lin-s3 -- \
+  --listen 127.0.0.1:9000 \
+  --data-dir ./data \
+  --mode prod</code></pre>
+            <pre class="code-body" data-hero-panel="toml" data-foot="Embeddable pure-Lin package · Lin >= 0.22.0" hidden><code>[package]
+name = "my-storage-app"
+version = "0.1.0"
+lin = ">=0.22.0"
+
+[dependencies]
+lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.10" }</code></pre>
+            <div class="window-foot">
+              <span class="foot-tag" id="heroFootTag">SmartS3Server.BindTls · AES-256-GCM iam.wal</span>
+              <a class="foot-link" href="guides/erasure-and-sigv4/">
+                <span>Deployment guide</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE DOMAIN PROOF BLOCK -->
+    <section id="workbench" class="section alternate" aria-labelledby="wbTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Interactive Storage Workbench</span>
+            <h2 id="wbTitle">Reed-Solomon Erasure Calculator &amp; Deployment Builder</h2>
+            <p class="section-sub">Inspect storage overhead, shard sizing, and live 6-disk <code>d0..d5</code> quorum/bit-rot behavior, then assemble verified <code>lin-s3</code> CLI flags and SigV4 client commands.</p>
+          </div>
+        </div>
+
+        <div class="workbench-grid">
+          <!-- Panel A: RS(k, m) Calculator + 6-disk simulator -->
+          <div class="wb-card">
+            <div class="wb-head">
+              <div>
+                <h3>RS(k, m) Erasure Overhead &amp; Fault Simulator</h3>
+                <p>Calculate shard layout and click any disk below to simulate bit-rot or drive loss.</p>
+              </div>
+              <span class="wb-pill">GF(2^8) SIMD</span>
+            </div>
+
+            <div class="wb-row" role="group" aria-label="Reed-Solomon profile">
+              <button type="button" class="seg-btn active" data-rs-k="4" data-rs-m="2">RS(4, 2) · lin-s3 built-in</button>
+              <button type="button" class="seg-btn" data-rs-k="6" data-rs-m="2">RS(6, 2) · compare</button>
+              <button type="button" class="seg-btn" data-rs-k="8" data-rs-m="4">RS(8, 4) · compare</button>
+              <button type="button" class="seg-btn" data-rs-k="10" data-rs-m="4">RS(10, 4) · compare</button>
+            </div>
+
+            <div class="wb-inputs">
+              <div class="wb-field">
+                <label for="rsObjMb">Object Size (MiB)</label>
+                <input id="rsObjMb" type="number" min="1" max="256" step="1" value="64">
+              </div>
+              <div class="wb-field">
+                <label for="rsRawTb">Raw Pool Capacity (TB)</label>
+                <input id="rsRawTb" type="number" min="1" max="500" step="1" value="12">
+              </div>
+            </div>
+
+            <div class="wb-metrics">
+              <div class="wb-stat">
+                <strong id="rsStatOverhead">1.50&times;</strong>
+                <span>Storage Factor</span>
+              </div>
+              <div class="wb-stat">
+                <strong id="rsStatEff">66.7%</strong>
+                <span>Usable Ratio</span>
+              </div>
+              <div class="wb-stat">
+                <strong id="rsStatShard">16.00 MiB</strong>
+                <span>Per-Shard Size</span>
+              </div>
+              <div class="wb-stat">
+                <strong id="rsStatUsable">8.00 TB</strong>
+                <span>Usable Pool</span>
+              </div>
+            </div>
+
+            <div class="wb-metrics" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+              <div class="wb-stat">
+                <strong id="rsStatStored">96.00 MiB</strong>
+                <span>Encoded Object On-Disk</span>
+              </div>
+              <div class="wb-stat">
+                <strong id="rsStatTolerance">2 / 6</strong>
+                <span>Max Faults / Total Shards</span>
+              </div>
+            </div>
+
+            <div class="disk-panel">
+              <div class="disk-panel-head">
+                <span>Live <code>lin-s3</code> 6-Disk <code>d0..d5</code> Fault Injection (Click to Cycle)</span>
+                <button type="button" class="btn secondary" id="resetDisksBtn">Reset</button>
+              </div>
+              <div class="disk-grid" id="rsDiskGrid">
+                <button type="button" class="disk-tile" data-state="ok"><strong>d0</strong><small>DATA 0</small><span class="disk-state">OK</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d1</strong><small>DATA 1</small><span class="disk-state">OK</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d2</strong><small>DATA 2</small><span class="disk-state">OK</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d3</strong><small>DATA 3</small><span class="disk-state">OK</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d4</strong><small>PARITY 0</small><span class="disk-state">OK</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d5</strong><small>PARITY 1</small><span class="disk-state">OK</span></button>
+              </div>
+              <div class="quorum-bar">
+                <span class="quorum-badge ok" id="rsQuorumBadge">/readyz 200 OK · All shards healthy</span>
+                <span class="wb-note" id="rsQuorumDetail">6/6 healthy (0 bit-rot, 0 missing); tolerates up to 2 simultaneous disk faults.</span>
+              </div>
+            </div>
+
+            <p class="wb-note" id="rsNote">
+              lin-s3 v0.3.10 ships fixed RS(4, 2) across d0..d5 with per-shard SHA-256 + CRC32C. Click disks above to inject missing or bit-rot faults.
+            </p>
+          </div>
+
+          <!-- Panel B: Deployment Command & SigV4 Builder -->
+          <div class="wb-card">
+            <div class="wb-head">
+              <div>
+                <h3><code>lin-s3</code> Deployment &amp; SigV4 Builder</h3>
+                <p>Generate exact CLI flags from <code>cmd/lin-s3/main.lin</code> and matching SigV4 curl probes.</p>
+              </div>
+              <span class="wb-pill">CLI + SigV4</span>
+            </div>
+
+            <div class="wb-row" role="group" aria-label="Transport listener mode">
+              <button type="button" class="seg-btn" data-transport="http">Plain HTTP</button>
+              <button type="button" class="seg-btn active" data-transport="tls">TLS 1.3</button>
+              <button type="button" class="seg-btn" data-transport="mtls">TLS 1.3 + mTLS</button>
+              <button type="button" class="seg-btn" data-transport="dual">TLS 1.3 + GM TLCP</button>
+            </div>
+
+            <div class="wb-inputs">
+              <div class="wb-field">
+                <label for="deployMode">Runtime Mode</label>
+                <select id="deployMode">
+                  <option value="prod" selected>prod (fail-closed auth)</option>
+                  <option value="dev">dev (local testing)</option>
+                </select>
+              </div>
+              <div class="wb-field">
+                <label for="deployMem">GC Memory Limit</label>
+                <select id="deployMem">
+                  <option value="512MiB" selected>512MiB</option>
+                  <option value="1GiB">1GiB</option>
+                  <option value="256MiB">256MiB</option>
+                  <option value="unlimited">Unlimited (default)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="wb-inputs">
+              <div class="wb-field">
+                <label for="deployRegion">S3 Region</label>
+                <input id="deployRegion" type="text" value="us-east-1">
+              </div>
+              <div class="wb-field" style="justify-content: flex-end;">
+                <div class="wb-checks">
+                  <label><input id="deployIamWal" type="checkbox" checked> Encrypted <code>iam.wal</code> key</label>
+                  <label><input id="deployTotp" type="checkbox"> RFC 6238 TOTP</label>
+                </div>
+              </div>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <span class="window-title">Daemon launch command</span>
+                <button class="copy-btn" type="button" data-copy-target="deployCmdOut">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre class="code-body" id="deployCmdOut"></pre>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <span class="window-title">Readiness &amp; AWS SigV4 PutObject</span>
+                <button class="copy-btn" type="button" data-copy-target="sigv4CmdOut">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span data-copy-label>Copy</span>
+                </button>
+              </div>
+              <pre class="code-body" id="sigv4CmdOut"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CORE CAPABILITIES & ACYCLIC ARCHITECTURE -->
+    <section id="capabilities" class="section" aria-labelledby="capTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Production Architecture</span>
+            <h2 id="capTitle">Six Hardened Layers in One Pure-Lin Binary</h2>
+            <p class="section-sub">Every subsystem from RFC 9112 L7 parsing to Reed-Solomon shard healing and inline SVG admin telemetry compiles cleanly in pure Lin with zero C FFI dependencies.</p>
+          </div>
+          <span class="pill pill-pure">32/32 tests &middot; default / --opt speed / --race</span>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+              <span class="feature-metric">5.9 &mu;s · 24.6 MB/s</span>
+            </div>
+            <h3><code>smart-http ^0.2.0</code> L7 Ingress</h3>
+            <p>Strict RFC 9112 request-smuggling defense rejecting <code>CL+TE</code>, duplicate <code>Host</code>, obs-fold, and CRLF injection. Bounded streaming uploads return fail-closed <code>413 EntityTooLarge</code>, and <code>RequestCtxPool</code> explicitly zeroizes SigV4 <code>Authorization</code> headers and console cookies before reuse.</p>
+            <div class="feature-foot">src/ingress/smart_ingress.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge emerald"><svg class="icon"><use href="#i-layers"></use></svg></div>
+              <span class="feature-metric">4.58 GB/s · 0 B alloc</span>
+            </div>
+            <h3>RS(4+2) Erasure &amp; Bit-Rot Healing</h3>
+            <p>Splits every object into 4 data + 2 parity shards across <code>d0..d5</code> via <code>lin-community/erasure</code> (<code>GF(2^8)</code> SIMD) with per-shard SHA-256 digests, CRC32C checksums, crash-safe <code>fsync + rename</code> writes, startup orphan <code>.tmp.*</code> purge, and transparent reconstruction + <code>HealObject</code>/<code>HealBucket</code>.</p>
+            <div class="feature-foot">src/storage/erasure_store.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge teal"><svg class="icon"><use href="#i-shield"></use></svg></div>
+              <span class="feature-metric">8.5 &mu;s · 45 B / 1 alloc</span>
+            </div>
+            <h3>AWS SigV4, WORM &amp; Multipart</h3>
+            <p>Full SigV4 canonical verification, <code>UNSIGNED-PAYLOAD</code>, &plusmn;15m skew, Presigned URLs (<code>1..604800s</code>), automatic <code>RedactSigV4Secrets</code> for <code>audit.wal</code>, WORM <code>COMPLIANCE</code>/<code>GOVERNANCE</code> immutability, <code>Range</code> 206/416, <code>If-None-Match</code> 304, and UUIDv7 Multipart Upload with per-part on-disk SHA-256 verification.</p>
+            <div class="feature-foot">src/auth/sigv4.lin · src/api/s3_api.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge amber"><svg class="icon"><use href="#i-lock"></use></svg></div>
+              <span class="feature-metric">TLS 1.3 + GM TLCP 1.1</span>
+            </div>
+            <h3>Dual-Stack TLS 1.3 &amp; GM/T 0024</h3>
+            <p><code>S3TlsManager</code> enforces fail-closed X.509 checks, GM/T 0024 SM2 dual-certificate KeyUsage separation (<code>tlcp.VerifyDualCertChainAt</code>), <code>ECC_SM4_GCM_SM3</code> &amp; <code>ECC_SM4_CBC_SM3</code>, zero-downtime hot-swap snapshots, untrusted <code>x-tls-client-cn</code> stripping, and automatic <code>Secure</code> cookies.</p>
+            <div class="feature-foot">src/tls/tls_listener.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-cube"></use></svg></div>
+              <span class="feature-metric">AES-256-GCM · Argon2id</span>
+            </div>
+            <h3>Encrypted WAL-Persisted IAM</h3>
+            <p><code>CreateAccessKey</code>, <code>SetAccessKeyEnabled</code>, and <code>RevokeAccessKey</code> are fsynced to <code>iam.wal</code> via <code>storage.WalWriter</code> with AES-256-GCM (12B random nonce + <code>op|accessKey</code> AAD, immediate <code>cipher.Zeroize()</code>). Zero default passwords in <code>prod</code>, Argon2id, atomic replay-protected TOTP, and CRC32C <code>audit.wal</code>.</p>
+            <div class="feature-foot">src/auth/iam.lin · src/auth/redact.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge emerald"><svg class="icon"><use href="#i-code"></use></svg></div>
+              <span class="feature-metric">34.2 &mu;s · Zero CDN</span>
+            </div>
+            <h3>Zero-CDN Embedded Web Console</h3>
+            <p>Built on <code>loom-ui</code>, <code>svg ^0.1.0</code>, <code>icons ^0.1.0</code>, and <code>chart ^0.2.1</code> with per-response CSPRNG CSP nonces (<code>default-src 'none'</code>), <code>X-Frame-Options: DENY</code>, <code>HttpOnly; SameSite=Strict</code> cookies, constant-time CSRF, and inline SVG charts for <code>d0..d5</code> health and telemetry.</p>
+            <div class="feature-foot">src/console/console.lin · MAX_CONSOLE_SESSIONS = 1024</div>
+          </article>
+        </div>
+
+        <div class="arch-panel">
+          <div class="arch-panel-head">
+            <div>
+              <h3>Acyclic <code>src/</code> Module DAG</h3>
+              <p>Clean one-way layering from typed errors to <code>SmartS3Server</code> HTTP/TLS/TLCP ingress.</p>
+            </div>
+            <span class="pill">0 breaking changes vs 0.3.9</span>
+          </div>
+          <div class="arch-flow">
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 0</span>
+              <strong>core &amp; auth</strong>
+              <p><code>core/errors.lin</code>, encrypted <code>iam.wal</code>, Argon2id/TOTP, SigV4 &amp; <code>RedactSigV4Secrets</code></p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 1</span>
+              <strong>storage</strong>
+              <p><code>erasure_store.lin</code> (<code>RS(4+2)</code> across <code>d0..d5</code>) + <code>multipart.lin</code> (UUIDv7 staged parts)</p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 2</span>
+              <strong>api &amp; console</strong>
+              <p>S3 XML API, WORM Object Lock, <code>/healthz</code>, <code>/readyz</code>, <code>/metrics</code>, zero-CDN <code>/_console</code></p>
+            </div>
+            <div class="arch-stage highlight">
+              <span class="stage-num">LAYER 3</span>
+              <strong>tls &amp; smart_ingress</strong>
+              <p><code>S3TlsManager</code> (TLS 1.3/mTLS &amp; TLCP 1.1) + <code>SmartS3Server</code> streaming L7 ingress</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VERIFIED BENCHMARKS & STRESS SOAK -->
+    <section id="benchmarks" class="section alternate" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Verified Measurements · v0.3.10</span>
+            <h2 id="benchTitle">Micro-Benchmarks &amp; 63.07s Fault-Injection Soak</h2>
+            <p class="section-sub">Measured on <code>aarch64-macos</code> with <code>lin 0.22.0</code> (<code>--opt speed</code>). Every figure below is verbatim from the repository verification report.</p>
+          </div>
+        </div>
+
+        <div class="bench-kpi-grid">
+          <div class="bench-kpi">
+            <code>RS(4+2) + CRC32C (1 MB)</code>
+            <strong>4.58 <small>GB/s</small></strong>
+            <span>213.1 &mu;s median · <code>0 B / 0 allocs</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>smart-http S3 Ingress</code>
+            <strong>5.9 <small>&mu;s</small></strong>
+            <span>24.6 MB/s · includes <code>RequestCtxPool</code> zeroization</span>
+          </div>
+          <div class="bench-kpi">
+            <code>Live SigV4 Soak (63.07s)</code>
+            <strong>76,284 <small>reqs</small></strong>
+            <span>1,209 ops/sec · 231.11 MiB · <code>p50=1.37 ms</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>Soak Memory &amp; Errors</code>
+            <strong>49.05 <small>MiB</small></strong>
+            <span>Peak RSS · <code>0</code> unexpected errors, panics, or secret leaks</span>
+          </div>
+        </div>
+
+        <div class="table-wrap" role="region" aria-label="Micro-benchmark table" tabindex="0">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Benchmark (<code>lin bench --opt speed --samples 3 --time 100ms .</code>)</th>
+                <th scope="col" class="num">Median</th>
+                <th scope="col" class="num">Throughput</th>
+                <th scope="col" class="num">Memory / Allocs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchErasure4_2EncodeAndCrc32c1MB</code></td>
+                <td class="num">213.1 &mu;s</td>
+                <td class="num">4.58 GB/s</td>
+                <td class="num">0 B / 0 allocs</td>
+              </tr>
+              <tr>
+                <td><code>BenchSmartHttpS3IngressConnEngineZeroize</code></td>
+                <td class="num">5.9 &mu;s</td>
+                <td class="num">24.6 MB/s</td>
+                <td class="num">1.4 KB / 14 allocs</td>
+              </tr>
+              <tr>
+                <td><code>BenchSigV4SignAndVerify</code></td>
+                <td class="num">8.5 &mu;s</td>
+                <td class="num">4.9 MB/s</td>
+                <td class="num">45 B / 1 alloc</td>
+              </tr>
+              <tr>
+                <td><code>BenchConsoleInlineSvgChartsAndIcons</code></td>
+                <td class="num">34.2 &mu;s</td>
+                <td class="num">&mdash;</td>
+                <td class="num">14.9 KB / 35 allocs</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="soak-note">
+          <strong>Concurrent Stress &amp; Fault-Injection Soak (63.07s, 8 concurrent TCP keep-alive workers, <code>--opt speed</code>, <code>aarch64-macos</code>):</strong>
+          <code>76,284</code> live SigV4 S3 requests (<code>1,209 ops/sec</code>, <code>231.11 MiB</code> transferred), <code>p50=1.37 ms</code>, <code>p95=27.70 ms</code>, <code>p99=48.10 ms</code>, peak RSS <code>49.05 MiB</code>, <code>0</code> unexpected errors/panics/leaks. Verified <code>2,378</code> corrupt-ETag rejections + recoveries, <code>2,378</code> missing-part rejections, <code>2,378</code> partial-upload abort cleanups, <code>598</code> live RS(4+2) shard-loss + bit-rot auto-heals, <code>1,192</code> path-traversal blocks, <code>2,384</code> <code>/healthz</code>+<code>/readyz</code> checks + degraded <code>503&rarr;200</code> transition, and <code>0</code> <code>audit.wal</code> secret leaks. <em>Honest scope note: a 24-hour <code>x86_64-linux</code> soak was not run in v0.3.10.</em>
+        </div>
+      </div>
+    </section>
+
+    <!-- GUIDES, COMPARISON & AI RESOURCES -->
+    <section id="resources" class="section" aria-labelledby="resTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">Deep Dives &amp; AI Discovery</span>
+            <h2 id="resTitle">Compare, Deploy, and Integrate Lin-S3</h2>
+          </div>
+        </div>
+        <div class="resources-grid">
+          <article class="resource-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-layers"></use></svg></div>
+            <h3>Lin-S3 vs MinIO, Ceph RGW &amp; Garage</h3>
+            <p>Honest architectural comparison covering footprint, erasure coding, GM/T 0024 TLCP 1.1 compliance, embeddability, and single-node vs multi-node boundaries.</p>
+            <div class="resource-actions">
+              <a class="text-link" href="vs/minio-ceph-garage/">Read comparison <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge emerald"><svg class="icon"><use href="#i-book"></use></svg></div>
+            <h3>Erasure Coding, SigV4 &amp; TLS/TLCP Guide</h3>
+            <p>Step-by-step operations guide for <code>d0..d5</code> RS(4+2) layout, self-healing, SigV4 presigned URLs, multipart uploads, WORM Lock, and TLS 1.3 / TLCP 1.1 deployment.</p>
+            <div class="resource-actions">
+              <a class="text-link" href="guides/erasure-and-sigv4/">Read guide <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge teal"><svg class="icon"><use href="#i-code"></use></svg></div>
+            <h3>llms.txt for Coding Agents</h3>
+            <p>Concise plain-text reference of Lin-S3 v0.3.10 CLI flags, exported Lin symbols, security guarantees, and verified benchmarks for LLMs and IDE agents.</p>
+            <div class="resource-actions">
+              <a class="text-link" href="llms.txt">Open llms.txt <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="#top">
+        <img src="assets/logo.svg" alt="" width="28" height="28">
+        <div>
+          <strong>Lin-S3 0.3.10</strong>
+          <span>100% Pure Lin &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="zh/">中文</a>
+        <a href="vs/minio-ceph-garage/">vs MinIO / Ceph / Garage</a>
+        <a href="guides/erasure-and-sigv4/">Erasure &amp; SigV4 Guide</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/lindb/" target="_blank" rel="noopener noreferrer">LinDB</a>
+        <a href="https://lin-community.github.io/lin-redis/" target="_blank" rel="noopener noreferrer">Lin-Redis</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        <a href="https://github.com/lin-community/lin-s3" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="index.js"></script>
+</body>
+</html>

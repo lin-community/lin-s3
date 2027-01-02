@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>RS(4+2) Erasure Coding, AWS SigV4 &amp; TLS 1.3 Deployment Guide · Lin-S3 for Lin Programming Language</title>
+  <meta name="description" content="Hands-on guide for Lin-S3 0.3.10 (Lin Programming Language / Lin Lang): Reed-Solomon RS(4+2) erasure coding &amp; bit-rot auto-healing, AWS SigV4 &amp; Presigned URLs, bounded streaming multipart uploads, WORM Object Lock, TLS 1.3 (+mTLS), and GM/T 0024 TLCP 1.1 deployment.">
+  <link rel="canonical" href="https://lin-community.github.io/lin-s3/guides/erasure-and-sigv4/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-s3/guides/erasure-and-sigv4/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-s3/guides/erasure-and-sigv4/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Lin-S3 · Lin Programming Language">
+  <meta property="og:title" content="RS(4+2) Erasure Coding, AWS SigV4 &amp; TLS 1.3 Guide — Lin-S3 0.3.10">
+  <meta property="og:description" content="Deploy and operate Lin-S3 0.3.10 with RS(4+2) bit-rot healing, AWS SigV4, Presigned URLs, Multipart Uploads, WORM Object Lock, TLS 1.3 + mTLS, and GM/T 0024 TLCP 1.1.">
+  <meta property="og:url" content="https://lin-community.github.io/lin-s3/guides/erasure-and-sigv4/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-s3/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="RS(4+2) Erasure, SigV4 &amp; TLS 1.3 Guide · Lin-S3 for Lin Programming Language">
+  <meta name="twitter:description" content="Step-by-step Lin-S3 0.3.10 deployment guide: RS(4+2) erasure coding, AWS SigV4, multipart uploads, presigned URLs, and TLS 1.3 / TLCP 1.1.">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-s3/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "RS(4+2) Erasure Coding, AWS SigV4 & TLS 1.3 Deployment Guide for Lin-S3",
+    "description": "Hands-on operational guide to Reed-Solomon erasure coding, AWS SigV4, presigned URLs, multipart uploads, and TLS 1.3 / TLCP 1.1 in Lin-S3 0.3.10 for the Lin Programming Language.",
+    "url": "https://lin-community.github.io/lin-s3/guides/erasure-and-sigv4/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "Lin-S3",
+      "softwareVersion": "0.3.10",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/lin-s3",
+      "url": "https://lin-community.github.io/lin-s3/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const qTheme = new URLSearchParams(location.search).get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="30" height="30" alt="">
+        <span class="brand-word">Lin-S3</span>
+        <span class="brand-ver">v0.3.10</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/minio-ceph-garage/">vs MinIO &amp; Ceph</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">Lin-S3</a>
+          <span>/</span>
+          <span>Guide</span>
+        </div>
+
+        <h1>Reed-Solomon Erasure Coding, AWS SigV4 &amp; TLS 1.3 Deployment</h1>
+        <p class="subpage-lead">
+          This guide walks through operating <strong>Lin-S3 0.3.10</strong> (for the <strong>Lin Programming Language</strong>) in production: configuring <code>RS(4+2)</code> storage across <code>d0..d5</code>, verifying AWS SigV4 authentication and presigned URLs, running bounded streaming multipart uploads, enforcing WORM Object Lock, and terminating TLS 1.3 (+mTLS) or GM/T 0024 TLCP 1.1.
+        </p>
+
+        <h2>1. How RS(4+2) Erasure Coding &amp; Bit-Rot Auto-Healing Work</h2>
+        <p>
+          When <code>ErasureStore.Open(dataDir)</code> initializes, it manages six shard directories (<code>&lt;dataDir&gt;/d0</code> through <code>&lt;dataDir&gt;/d5</code>). Every object write is encoded via <code>lin-community/erasure</code> (<code>GF(2^8)</code> SIMD Reed-Solomon) into <strong>4 data shards + 2 parity shards</strong> (1.50&times; storage factor) and written atomically via <code>fsync + rename</code>.
+        </p>
+        <ul>
+          <li><strong>Integrity on every read:</strong> Each shard carries a SHA-256 digest alongside <code>storage</code> CRC32C checksums. Silent byte flips (bit-rot) or missing shard files are caught before data reaches the caller.</li>
+          <li><strong>Up to 2 simultaneous faults:</strong> Any combination of up to 2 missing or corrupted shards is transparently reconstructed on read and can be repaired in place via <code>HealObject</code> / <code>HealBucket</code>.</li>
+          <li><strong>Crash recovery &amp; readiness:</strong> Startup automatically purges orphan <code>.tmp.*</code> files and abandoned multipart staging directories. <code>GET /readyz</code> inspects RS quorum health and transitions cleanly between <code>200</code> and <code>503</code> when parity quorum is lost and restored.</li>
+        </ul>
+
+        <h2>2. Production Launch with TLS 1.3 (+mTLS) &amp; Encrypted IAM WAL</h2>
+        <p>
+          In <code>--mode prod</code>, Lin-S3 fails closed if <code>LIN_S3_ROOT_USER</code> is missing or <code>LIN_S3_ROOT_PASSWORD</code> is shorter than 12 characters. Providing an independent <code>LIN_S3_IAM_WAL_KEY</code> encrypts every sub-IAM AccessKey mutation persisted to <code>&lt;dataDir&gt;/iam.wal</code> with AES-256-GCM (random 12-byte nonce + <code>op|accessKey</code> AAD, immediate <code>cipher.Zeroize()</code>).
+        </p>
+        <div class="code-window compact">
+          <div class="window-head">
+            <span class="window-title">TLS 1.3 + optional mTLS production startup</span>
+            <button class="copy-btn" type="button" data-copy-target="guideTlsCmd">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-body" id="guideTlsCmd">export LIN_S3_ROOT_USER=adminroot
+export LIN_S3_ROOT_PASSWORD="StrongProductionPassword!2026"
+export LIN_S3_IAM_WAL_KEY="IndependentMasterKeyForIamWal!2026"
+
+lin run ./cmd/lin-s3 -- \
+  --listen 0.0.0.0:9443 \
+  --data-dir ./data \
+  --mode prod \
+  --region us-east-1 \
+  --memory-limit 512MiB \
+  --tls-cert ./certs/server.pem \
+  --tls-key ./certs/server-key.pem \
+  --tls-client-ca ./certs/client-ca.pem \
+  --tls-require-client-auth</pre>
+        </div>
+
+        <h3>Adding Dual-Stack GM/T 0024 SM2 TLCP 1.1</h3>
+        <p>
+          To serve Chinese commercial cryptography clients alongside TLS 1.3, pass <code>--tlcp-listen</code> together with separate signing and encryption certificates. <code>S3TlsManager</code> validates KeyUsage separation fail-closed at startup (<code>digitalSignature</code> on the signing cert; <code>keyEncipherment</code>/<code>dataEncipherment</code> on the encryption cert).
+        </p>
+        <div class="code-window compact">
+          <div class="window-head">
+            <span class="window-title">Dual-stack TLS 1.3 + GM/T 0024 TLCP 1.1</span>
+            <button class="copy-btn" type="button" data-copy-target="guideTlcpCmd">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-body" id="guideTlcpCmd">lin run ./cmd/lin-s3 -- \
+  --listen 0.0.0.0:9443 \
+  --tlcp-listen 0.0.0.0:9444 \
+  --tls-cert ./certs/server.pem --tls-key ./certs/server-key.pem \
+  --tlcp-sign-cert ./gm/sign.der --tlcp-sign-key ./gm/sign.key \
+  --tlcp-enc-cert ./gm/enc.der --tlcp-enc-key ./gm/enc.key</pre>
+        </div>
+        <div class="callout">
+          <strong>Key format note:</strong> <code>--tlcp-sign-key</code> and <code>--tlcp-enc-key</code> expect <strong>32 raw SM2 scalar bytes</strong>; <code>--tlcp-sign-cert</code> and <code>--tlcp-enc-cert</code> accept DER or single-block PEM.
+        </div>
+
+        <h2>3. AWS SigV4 Authentication, Presigned URLs &amp; Audit Redaction</h2>
+        <p>
+          <code>src/auth/sigv4.lin</code> implements full AWS SigV4 canonical signing and constant-time verification with a &plusmn;15 minute clock-skew window, <code>x-amz-content-sha256</code> / <code>UNSIGNED-PAYLOAD</code> support, and <code>X-Amz-Expires</code> bounds (<code>1..604800s</code>) for presigned URLs. Before any request context is returned to <code>RequestCtxPool</code>, <code>smart-http</code> ingress explicitly zeroizes SigV4 <code>Authorization</code> headers and console session cookies, and <code>RedactSigV4Secrets</code> strips credentials/signatures from <code>audit.wal</code>.
+        </p>
+        <div class="code-window compact">
+          <div class="window-head">
+            <span class="window-title">Bucket creation, PutObject, Range GetObject &amp; Prometheus metrics</span>
+            <button class="copy-btn" type="button" data-copy-target="guideCurlCmd">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-body" id="guideCurlCmd"># Create bucket
+curl -X PUT --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "$LIN_S3_ROOT_USER:$LIN_S3_ROOT_PASSWORD" \
+  https://127.0.0.1:9443/artifacts --cacert ./certs/server.pem
+
+# Upload object with streaming SigV4
+curl -X PUT --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "$LIN_S3_ROOT_USER:$LIN_S3_ROOT_PASSWORD" \
+  -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+  --data-binary @release.bin \
+  https://127.0.0.1:9443/artifacts/release.bin --cacert ./certs/server.pem
+
+# Byte-range read (206 Partial Content) &amp; health / metrics
+curl -H "Range: bytes=0-1023" --aws-sigv4 "aws:amz:us-east-1:s3" \
+  --user "$LIN_S3_ROOT_USER:$LIN_S3_ROOT_PASSWORD" \
+  https://127.0.0.1:9443/artifacts/release.bin --cacert ./certs/server.pem
+curl -fsS --cacert ./certs/server.pem https://127.0.0.1:9443/healthz
+curl -fsS --cacert ./certs/server.pem https://127.0.0.1:9443/readyz
+curl -fsS --cacert ./certs/server.pem https://127.0.0.1:9443/metrics</pre>
+        </div>
+
+        <h2>4. Bounded Streaming Multipart Uploads &amp; WORM Object Lock</h2>
+        <ul>
+          <li><strong>UUIDv7 Multipart Uploads:</strong> <code>S3StreamUploadDispatcher</code> handles both fixed-length and <code>Transfer-Encoding: chunked</code> uploads under strict <code>maxBodyBytes</code> bounds (returning fail-closed <code>413 EntityTooLarge</code> on overflow). On <code>CompleteMultipartUpload</code>, Lin-S3 verifies every staged part&apos;s on-disk SHA-256 and ETag before assembling into <code>RS(4+2)</code>.</li>
+          <li><strong>WORM Object Lock:</strong> Supports <code>COMPLIANCE</code> and <code>GOVERNANCE</code> retention modes, blocking premature overwrite or deletion across <code>PUT</code>, <code>DELETE</code>, and Multipart completion.</li>
+          <li><strong>Zero-CDN Web Console (<code>/_console</code>):</strong> Inspect <code>d0..d5</code> disk health, fault-tolerance budget, and live S3 throughput charts directly in the browser without external scripts or CDNs; protected by per-response CSPRNG CSP nonces, <code>X-Frame-Options: DENY</code>, <code>HttpOnly; SameSite=Strict</code> (+<code>Secure</code> over TLS/TLCP) cookies, constant-time CSRF tokens, and bounded sessions (<code>MAX_CONSOLE_SESSIONS = 1024</code>).</li>
+        </ul>
+
+        <h2>5. Verify Locally with Lin Toolchain</h2>
+        <div class="code-window compact">
+          <div class="window-head">
+            <span class="window-title">Format, lint, test &amp; benchmark gates</span>
+            <button class="copy-btn" type="button" data-copy-target="guideVerifyCmd">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <pre class="code-body" id="guideVerifyCmd">lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache --opt speed .
+lin bench --opt speed --samples 3 --time 100ms .</pre>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/logo.svg" alt="" width="28" height="28">
+        <div>
+          <strong>Lin-S3 0.3.10</strong>
+          <span>100% Pure Lin &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/minio-ceph-garage/">vs MinIO / Ceph / Garage</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/lindb/" target="_blank" rel="noopener noreferrer">LinDB</a>
+        <a href="https://lin-community.github.io/lin-redis/" target="_blank" rel="noopener noreferrer">Lin-Redis</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        <a href="https://github.com/lin-community/lin-s3" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js"></script>
+</body>
+</html>

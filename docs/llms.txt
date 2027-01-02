@@ -1,0 +1,84 @@
+# lin-s3 v0.3.10 — Pure-Lin S3-Compatible Object Storage (Lin Programming Language)
+
+> Official site: https://lin-community.github.io/lin-s3/
+> Chinese docs: https://lin-community.github.io/lin-s3/zh/
+> Comparison (MinIO / Ceph RGW / Garage): https://lin-community.github.io/lin-s3/vs/minio-ceph-garage/
+> Hands-on guide (RS(4+2) Erasure & SigV4): https://lin-community.github.io/lin-s3/guides/erasure-and-sigv4/
+> Source repository: https://github.com/lin-community/lin-s3
+> License: Apache-2.0
+> Minimum Lin version: >= 0.22.0
+> Package dependency: `lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.10" }`
+
+## Overview
+
+`lin-s3` (`v0.3.10`) is a production-grade, 100% pure-Lin S3-compatible object storage daemon and embeddable library for the Lin Programming Language. It runs with zero C FFI dependencies and zero external web CDNs.
+
+## Core Capabilities
+
+- **L7 S3 Ingress (`smart-http ^0.2.0`, `src/ingress/smart_ingress.lin`)**:
+  - `SmartS3Server` (`BindHttp`, `BindTls`, `BindTlcp`), `SmartS3Handler`, and `S3StreamUploadDispatcher`.
+  - Strict RFC 9112 request-smuggling defense (`HttpLimits` rejecting `CL+TE`, duplicate `Host`, obs-fold, CTL/CRLF injection).
+  - Bounded streaming uploads (`PutObject` and Multipart `UploadPart`, including `Transfer-Encoding: chunked`) enforcing `maxBodyBytes` with fail-closed `413 EntityTooLarge` and post-request buffer zeroization.
+  - Unlimited keep-alive (`maxKeepAliveRequests = 0`), `TCP_NODELAY`, coalesced pipelined batching, and zero-leak `RequestCtxPool` explicitly zeroizing SigV4 `Authorization` headers and console session cookies before reuse (`PoolStats()`).
+- **Reed-Solomon `k=4, m=2` Erasure Coding & Self-Healing (`src/storage/erasure_store.lin`)**:
+  - Splits objects into 4 data + 2 parity shards across 6 disk directories (`d0..d5`) via `lin-community/erasure` (`GF(2^8)` SIMD).
+  - Per-shard SHA-256 digests, `storage` CRC32C checksums, crash-safe `fsync + rename` atomic writes, and startup orphan `.tmp.*` purge.
+  - Tolerates up to 2 simultaneous faults (missing or bit-rotted shards) with transparent read reconstruction and `HealObject` / `HealBucket`.
+- **AWS SigV4, Presigned URLs, S3 HTTP API, WORM & Multipart (`src/auth/`, `src/api/s3_api.lin`, `src/storage/multipart.lin`)**:
+  - Full SigV4 canonical request, `x-amz-content-sha256` / `UNSIGNED-PAYLOAD`, +/-15m clock-skew window, `X-Amz-Expires` (`1..604800s`), constant-time signature verification, and automatic `RedactSigV4Secrets` redaction for `audit.wal`.
+  - Bucket APIs (`ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket` `409`, `ListObjectsV2`), Object APIs (`PutObject` with `magic-mime` & WORM `COMPLIANCE`/`GOVERNANCE` protection across `PUT`/`DELETE`/`Multipart`, `GetObject` with `Range` `206`/`416` & `If-None-Match` `304`, `HeadObject`, `DeleteObject`), UUIDv7 Multipart Upload with startup orphan staging purge and per-part on-disk SHA-256 check on `Complete`, plus `/healthz`, `/readyz` (RS quorum-aware `200`/`503`), and `/metrics` (Prometheus).
+- **TLS 1.3 (+mTLS) & GM/T 0024 SM2 Dual-Cert TLCP 1.1 (`src/tls/tls_listener.lin`)**:
+  - `S3TlsManager` enforces fail-closed X.509 validation, GM/T 0024 dual-cert KeyUsage separation (`tlcp.VerifyDualCertChainAt`: `digitalSignature` on sign cert; `keyEncipherment`/`dataEncipherment` on enc cert), and zero-downtime certificate hot-swap snapshots.
+  - Supports `ECC_SM4_GCM_SM3` and `ECC_SM4_CBC_SM3`, strips untrusted `x-tls-client-cn`, stamps verified `PeerSubject()`, and sets `Secure` cookies on `/_console`.
+- **Encrypted WAL-Persisted IAM (`src/auth/iam.lin`)**:
+  - `CreateAccessKey`, `SetAccessKeyEnabled`, and `RevokeAccessKey` are fsynced to `<dataDir>/iam.wal` via `storage.WalWriter` encrypted at rest with AES-256-GCM (12-byte random nonce + `op|accessKey` AAD, key zeroized via `cipher.Zeroize()`).
+  - Zero hardcoded default passwords (`prod` mode fails closed without `LIN_S3_ROOT_USER` and `LIN_S3_ROOT_PASSWORD` >= 12 chars), Argon2id password hashing, optional RFC 6238 TOTP with atomic replay protection (`lastTotpStep`), bounded console sessions (`MAX_CONSOLE_SESSIONS = 1024`), and CRC32C `audit.wal`.
+- **Zero-CDN Embedded Web Admin Console (`src/console/console.lin`)**:
+  - Combines `loom-ui`, `svg ^0.1.0`, `icons ^0.1.0`, and `chart ^0.2.1` with zero external CDNs.
+  - Per-response CSPRNG CSP nonce (`default-src 'none'; style-src 'self' 'nonce-...'`), `X-Frame-Options: DENY`, `HttpOnly; SameSite=Strict` cookies, and constant-time CSRF verification.
+
+## CLI Quick Reference (`cmd/lin-s3/main.lin`)
+
+```bash
+export LIN_S3_ROOT_USER=adminroot
+export LIN_S3_ROOT_PASSWORD="StrongProductionPassword!2026"
+export LIN_S3_IAM_WAL_KEY="IndependentMasterKeyForIamWal!2026"
+lin run ./cmd/lin-s3 -- \
+  --listen 0.0.0.0:9443 \
+  --data-dir ./data \
+  --mode prod \
+  --region us-east-1 \
+  --memory-limit 512MiB \
+  --tls-cert ./certs/server.pem \
+  --tls-key ./certs/server-key.pem \
+  --tls-client-ca ./certs/client-ca.pem \
+  --tls-require-client-auth
+```
+
+Optional GM/T 0024 dual-certificate TLCP 1.1 flags:
+`--tlcp-listen 0.0.0.0:9444 --tlcp-sign-cert ./gm/sign.der --tlcp-sign-key ./gm/sign.key --tlcp-enc-cert ./gm/enc.der --tlcp-enc-key ./gm/enc.key [--tlcp-client-ca ...] [--tlcp-require-client-auth]`
+(SM2 private keys expect 32 raw scalar bytes; certificates accept DER or single-block PEM.)
+
+## Verified Benchmarks & Soak (`v0.3.10`, `aarch64-macos`, `lin 0.22.0`)
+
+- Static & SemVer: `lin fmt --check .` OK; `lin check --deny-warnings --include-tests .`, `--target x86_64-linux`, and `cmd/lin-s3` all `0` warnings; `lin semver-check --rev 0.3.9 .` = `0 breaking`.
+- Tests: `32/32` passing across default, `--opt speed`, and `--race`.
+- Micro-benchmarks (`lin bench --opt speed --samples 3 --time 100ms .`):
+  - `BenchErasure4_2EncodeAndCrc32c1MB`: `213.1 us` median (`4.58 GB/s`, `0 B / 0 allocs`)
+  - `BenchSmartHttpS3IngressConnEngineZeroize`: `5.9 us` median (`24.6 MB/s`, `1.4 KB / 14 allocs`)
+  - `BenchSigV4SignAndVerify`: `8.5 us` median (`4.9 MB/s`, `45 B / 1 alloc`)
+  - `BenchConsoleInlineSvgChartsAndIcons`: `34.2 us` median (`14.9 KB / 35 allocs`)
+- Concurrent stress & fault-injection soak (`63.07s`, 8 concurrent TCP keep-alive workers, `--opt speed`, `aarch64-macos`):
+  - `76,284` live SigV4 S3 requests (`1,209 ops/sec`, `231.11 MiB` transferred)
+  - Latency: `p50=1.37 ms`, `p95=27.70 ms`, `p99=48.10 ms`, peak RSS `49.05 MiB`, `0` unexpected errors/panics/leaks
+  - Faults verified: `2,378` corrupt-ETag rejections, `2,378` missing-part rejections, `2,378` partial-upload abort cleanups, `598` live RS(4+2) shard-loss + bit-rot auto-heals, `1,192` path-traversal blocks, `2,384` `/healthz`+`/readyz` checks + degraded `503->200` transition, `0` `audit.wal` secret leaks.
+  - Note: 24h `x86_64-linux` soak was not run in `v0.3.10`.
+
+## Key Public API Exports (`src/lin_s3.lin`)
+
+- `S3Server`, `S3ServerConfig`, `S3Metrics`, `S3ObjectGetPayload`
+- `SmartS3Server`, `SmartS3Handler`, `S3StreamUploadDispatcher`, `S3IngressConfig`, `S3IngressStats`
+- `ErasureStore`, `MultipartManager`, `PutObjectOptions`, `HealReport`, `RS_DATA_SHARDS`, `RS_PARITY_SHARDS`, `RS_TOTAL_SHARDS`
+- `IamManager`, `IamBootstrapConfig`, `SignRequestV4`, `VerifySigV4Header`, `PresignPathV4`, `VerifyPresignedUrl`, `RedactSigV4Secrets`
+- `S3TlsManager`, `LoadTls13ConfigFromFiles`, `LoadTlcpConfigFromFiles`
+- `HandleConsoleRequest`, `HandleConsoleRequestSecure`, `RenderDiskHealthChartSvg`, `RenderErasureResilienceChartSvg`

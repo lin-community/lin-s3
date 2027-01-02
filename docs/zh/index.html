@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="zh-CN" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lin-S3 0.3.10 · 面向 Lin 编程语言的 100% 纯 Lin S3 对象存储系统（Lin Programming Language）</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Programming Language / Lin Lang）的生产级 100% 纯 Lin S3 兼容对象存储系统 Lin-S3 0.3.10：集成 smart-http L7 接入层、k=4, m=2 Reed-Solomon 纠删码（4.58 GB/s，0 B 分配）与 Bit-rot 自愈、AWS SigV4 与预签名 URL、WORM 对象锁、TLS 1.3（+mTLS）与国密 GM/T 0024 SM2 双证书 TLCP 1.1、AES-256-GCM 加密 WAL IAM 及零 CDN Web 管理后台。">
+  <link rel="canonical" href="https://lin-community.github.io/lin-s3/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/lin-s3/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/lin-s3/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/lin-s3/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Lin-S3 · Lin 编程语言">
+  <meta property="og:title" content="Lin-S3 0.3.10 · 面向 Lin 编程语言的纯 Lin S3 对象存储系统">
+  <meta property="og:description" content="RS(4+2) Reed-Solomon 纠删码（4.58 GB/s，0 B 分配）、smart-http RFC 9112 防走私（5.9 us）、AWS SigV4（8.5 us）、WORM 对象锁、TLS 1.3 + 国密 TLCP 1.1，实测压测峰值 RSS 仅 49.05 MiB。">
+  <meta property="og:url" content="https://lin-community.github.io/lin-s3/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/lin-s3/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Lin-S3 0.3.10 · 面向 Lin Programming Language 的纯 Lin S3 对象存储">
+  <meta name="twitter:description" content="100% 纯 Lin S3 对象存储：RS(4+2) Bit-rot 自愈、AWS SigV4、WORM 锁、TLS 1.3 + 国密 TLCP 1.1、零 CDN Web 控制台。">
+  <meta name="twitter:image" content="https://lin-community.github.io/lin-s3/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Lin-S3",
+    "alternateName": "lin-s3 for Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.3.10",
+    "codeRepository": "https://github.com/lin-community/lin-s3",
+    "url": "https://lin-community.github.io/lin-s3/",
+    "mainEntityOfPage": "https://lin-community.github.io/lin-s3/zh/",
+    "description": "面向 Lin 编程语言的生产级 100% 纯 Lin S3 兼容对象存储系统，支持 RS(4+2) 纠删码自愈、smart-http 接入层、AWS SigV4、WORM 对象锁、TLS 1.3（+mTLS）与国密 GM/T 0024 双证书 TLCP 1.1、加密 WAL IAM 及零 CDN Web 管理后台。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const qTheme = new URLSearchParams(location.search).get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7Zm-9 5 9 5 9-5m-9 5v10"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6C10 4.5 6 4 2 5v14c4-1 8-.5 10 1 2-1.5 6-2 10-1V5c-4-1-8-.5-10 1Zm0 0v14"/></symbol>
+  </svg>
+
+  <a class="skip" href="#workbench">跳转到正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/logo.svg" width="30" height="30" alt="">
+        <span class="brand-word">Lin-S3</span>
+        <span class="brand-ver">v0.3.10</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#workbench">纠删码与部署</a>
+        <a href="#capabilities">核心架构</a>
+        <a href="#benchmarks">性能基准</a>
+        <a href="../vs/minio-ceph-garage/">对比 MinIO / Ceph</a>
+        <a href="../guides/erasure-and-sigv4/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn github-btn" href="https://github.com/lin-community/lin-s3" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开导航菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+        <div class="hero-rail"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill pill-pure">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.3.10 &middot; 100% 纯 Lin &middot; 零外部 CDN</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+
+          <h1 id="heroTitle">天生自愈的纯 Lin S3 对象存储系统。</h1>
+
+          <p class="hero-lead">
+            <strong>Lin-S3</strong> 是面向 <strong>Lin 编程语言（Lin Programming Language）</strong>的生产级 S3 兼容对象存储系统：集成 <code>smart-http ^0.2.0</code> RFC 9112 防走私 L7 接入层、<code>k=4, m=2</code> Reed-Solomon 纠删码与 SHA-256 Bit-rot 自愈、AWS SigV4 与预签名 URL、WORM 对象锁、TLS 1.3（+mTLS）与国密 GM/T 0024 SM2 双证书 TLCP 1.1、AES-256-GCM 加密 WAL IAM，以及零 CDN 嵌入式 Web 管理后台。
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn primary" href="#workbench">
+              <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+              <span>纠删码与部署生成器</span>
+            </a>
+            <a class="btn secondary-lg" href="../guides/erasure-and-sigv4/">
+              <svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg>
+              <span>纠删码与 SigV4 指南</span>
+            </a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/lin-s3" aria-label="复制安装命令">
+              <span class="prompt">$</span>
+              <code>lin add lin-community/lin-s3</code>
+              <span class="cmd-copy-state" aria-hidden="true">
+                <svg class="icon icon-copy"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick"><use href="#i-tick"></use></svg>
+              </span>
+            </button>
+          </div>
+
+          <div class="kpi-strip" aria-label="v0.3.10 实测指标">
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-cyan">4.58 GB/s</strong>
+              <span class="kpi-label">RS(4+2) + CRC32C · 0 B 分配</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-teal">5.9 &mu;s</strong>
+              <span class="kpi-label">smart-http 接入与池清零</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-emerald">8.5 &mu;s</strong>
+              <span class="kpi-label">AWS SigV4 签名与校验</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-amber">49.05 MiB</strong>
+              <span class="kpi-label">76,284 次并发压测峰值 RSS</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-preview">
+          <div class="code-window hero-code-card">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <div class="window-tabs" role="tablist" aria-label="快速启动示例">
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="tls">TLS 1.3 + mTLS</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="tlcp">国密 TLCP 1.1</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="http">明文 HTTP</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="toml">lin.toml</button>
+              </div>
+              <button class="copy-btn" id="heroCopyBtn" type="button">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span data-copy-label>复制</span>
+              </button>
+            </div>
+            <pre class="code-body" data-hero-panel="tls" data-foot="SmartS3Server.BindTls · AES-256-GCM 加密 iam.wal"><code>export LIN_S3_ROOT_USER=adminroot
+export LIN_S3_ROOT_PASSWORD="StrongProductionPassword!2026"
+export LIN_S3_IAM_WAL_KEY="IndependentMasterKeyForIamWal!2026"
+
+lin run ./cmd/lin-s3 -- \
+  --listen 0.0.0.0:9443 \
+  --data-dir ./data \
+  --mode prod \
+  --tls-cert ./certs/server.pem \
+  --tls-key ./certs/server-key.pem \
+  --tls-client-ca ./certs/client-ca.pem \
+  --tls-require-client-auth</code></pre>
+            <pre class="code-body" data-hero-panel="tlcp" data-foot="GM/T 0024 SM2 双证书 · ECC_SM4_GCM_SM3 / CBC_SM3" hidden><code># 同时开启 TLS 1.3 (:9443) 与国密 GM/T 0024 TLCP 1.1 (:9444)
+# SM2 私钥为 32 字节原始标量；证书支持 DER 或单块 PEM。
+lin run ./cmd/lin-s3 -- \
+  --listen 0.0.0.0:9443 \
+  --tlcp-listen 0.0.0.0:9444 \
+  --tls-cert ./certs/server.pem \
+  --tls-key ./certs/server-key.pem \
+  --tlcp-sign-cert ./gm/sign.der \
+  --tlcp-sign-key ./gm/sign.key \
+  --tlcp-enc-cert ./gm/enc.der \
+  --tlcp-enc-key ./gm/enc.key</code></pre>
+            <pre class="code-body" data-hero-panel="http" data-foot="SmartS3Server.BindHttp · RFC 9112 防走私" hidden><code>export LIN_S3_ROOT_USER=adminroot
+export LIN_S3_ROOT_PASSWORD="StrongProductionPassword!2026"
+
+lin run ./cmd/lin-s3 -- \
+  --listen 127.0.0.1:9000 \
+  --data-dir ./data \
+  --mode prod</code></pre>
+            <pre class="code-body" data-hero-panel="toml" data-foot="可嵌入纯 Lin 依赖包 · Lin >= 0.22.0" hidden><code>[package]
+name = "my-storage-app"
+version = "0.1.0"
+lin = ">=0.22.0"
+
+[dependencies]
+lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.10" }</code></pre>
+            <div class="window-foot">
+              <span class="foot-tag" id="heroFootTag">SmartS3Server.BindTls · AES-256-GCM 加密 iam.wal</span>
+              <a class="foot-link" href="../guides/erasure-and-sigv4/">
+                <span>查看部署指南</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE WORKBENCH -->
+    <section id="workbench" class="section alternate" aria-labelledby="wbTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">交互式存储工作台</span>
+            <h2 id="wbTitle">Reed-Solomon 纠删码计算器与部署命令生成器</h2>
+            <p class="section-sub">实时测算存储放大率、单分片大小与 6 盘 <code>d0..d5</code> 故障自愈多数派状态，并按 <code>cmd/lin-s3/main.lin</code> 真实参数生成启动命令与 SigV4 探测请求。</p>
+          </div>
+        </div>
+
+        <div class="workbench-grid">
+          <div class="wb-card">
+            <div class="wb-head">
+              <div>
+                <h3>RS(k, m) 纠删码开销与 6 盘故障模拟</h3>
+                <p>测算不同条带配比，并点击下方磁盘注入静默翻转（bit-rot）或掉盘故障。</p>
+              </div>
+              <span class="wb-pill">GF(2^8) SIMD</span>
+            </div>
+
+            <div class="wb-row" role="group" aria-label="Reed-Solomon 配比">
+              <button type="button" class="seg-btn active" data-rs-k="4" data-rs-m="2">RS(4, 2) · lin-s3 内置</button>
+              <button type="button" class="seg-btn" data-rs-k="6" data-rs-m="2">RS(6, 2) · 对比</button>
+              <button type="button" class="seg-btn" data-rs-k="8" data-rs-m="4">RS(8, 4) · 对比</button>
+              <button type="button" class="seg-btn" data-rs-k="10" data-rs-m="4">RS(10, 4) · 对比</button>
+            </div>
+
+            <div class="wb-inputs">
+              <div class="wb-field">
+                <label for="rsObjMb">对象大小 (MiB)</label>
+                <input id="rsObjMb" type="number" min="1" max="256" step="1" value="64">
+              </div>
+              <div class="wb-field">
+                <label for="rsRawTb">原始存储池容量 (TB)</label>
+                <input id="rsRawTb" type="number" min="1" max="500" step="1" value="12">
+              </div>
+            </div>
+
+            <div class="wb-metrics">
+              <div class="wb-stat">
+                <strong id="rsStatOverhead">1.50&times;</strong>
+                <span>存储放大倍数</span>
+              </div>
+              <div class="wb-stat">
+                <strong id="rsStatEff">66.7%</strong>
+                <span>有效空间占比</span>
+              </div>
+              <div class="wb-stat">
+                <strong id="rsStatShard">16.00 MiB</strong>
+                <span>单分片体积</span>
+              </div>
+              <div class="wb-stat">
+                <strong id="rsStatUsable">8.00 TB</strong>
+                <span>可用容量</span>
+              </div>
+            </div>
+
+            <div class="wb-metrics" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
+              <div class="wb-stat">
+                <strong id="rsStatStored">96.00 MiB</strong>
+                <span>落盘总占用</span>
+              </div>
+              <div class="wb-stat">
+                <strong id="rsStatTolerance">2 / 6</strong>
+                <span>容错盘数 / 总片数</span>
+              </div>
+            </div>
+
+            <div class="disk-panel">
+              <div class="disk-panel-head">
+                <span><code>lin-s3</code> 实机 6 盘 <code>d0..d5</code> 故障注入（点击循环切换状态）</span>
+                <button type="button" class="btn secondary" id="resetDisksBtn">重置</button>
+              </div>
+              <div class="disk-grid" id="rsDiskGrid">
+                <button type="button" class="disk-tile" data-state="ok"><strong>d0</strong><small>数据 0</small><span class="disk-state">健康</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d1</strong><small>数据 1</small><span class="disk-state">健康</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d2</strong><small>数据 2</small><span class="disk-state">健康</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d3</strong><small>数据 3</small><span class="disk-state">健康</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d4</strong><small>校验 0</small><span class="disk-state">健康</span></button>
+                <button type="button" class="disk-tile" data-state="ok"><strong>d5</strong><small>校验 1</small><span class="disk-state">健康</span></button>
+              </div>
+              <div class="quorum-bar">
+                <span class="quorum-badge ok" id="rsQuorumBadge">/readyz 200 OK · 全盘健康</span>
+                <span class="wb-note" id="rsQuorumDetail">当前 6/6 盘健康（0 翻转，0 缺盘），最多可容忍 2 盘故障。</span>
+              </div>
+            </div>
+
+            <p class="wb-note" id="rsNote">
+              lin-s3 v0.3.10 生产内置固定 RS(4, 2)（d0..d5 六盘目录，每片 SHA-256 + CRC32C）。点击上方磁盘可模拟缺盘或 bit-rot。
+            </p>
+          </div>
+
+          <div class="wb-card">
+            <div class="wb-head">
+              <div>
+                <h3><code>lin-s3</code> 部署命令与 SigV4 请求生成器</h3>
+                <p>按传输协议、运行模式与安全选项生成真实 CLI 启动命令与 SigV4 测试片段。</p>
+              </div>
+              <span class="wb-pill">CLI + SigV4</span>
+            </div>
+
+            <div class="wb-row" role="group" aria-label="传输协议模式">
+              <button type="button" class="seg-btn" data-transport="http">明文 HTTP</button>
+              <button type="button" class="seg-btn active" data-transport="tls">TLS 1.3</button>
+              <button type="button" class="seg-btn" data-transport="mtls">TLS 1.3 + mTLS</button>
+              <button type="button" class="seg-btn" data-transport="dual">TLS 1.3 + 国密 TLCP</button>
+            </div>
+
+            <div class="wb-inputs">
+              <div class="wb-field">
+                <label for="deployMode">运行模式</label>
+                <select id="deployMode">
+                  <option value="prod" selected>prod（无硬编码密码，fail-closed）</option>
+                  <option value="dev">dev（本地开发测试）</option>
+                </select>
+              </div>
+              <div class="wb-field">
+                <label for="deployMem">GC 软内存上限</label>
+                <select id="deployMem">
+                  <option value="512MiB" selected>512MiB</option>
+                  <option value="1GiB">1GiB</option>
+                  <option value="256MiB">256MiB</option>
+                  <option value="unlimited">不限制（默认）</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="wb-inputs">
+              <div class="wb-field">
+                <label for="deployRegion">S3 Region</label>
+                <input id="deployRegion" type="text" value="us-east-1">
+              </div>
+              <div class="wb-field" style="justify-content: flex-end;">
+                <div class="wb-checks">
+                  <label><input id="deployIamWal" type="checkbox" checked> 独立 <code>iam.wal</code> 主密钥</label>
+                  <label><input id="deployTotp" type="checkbox"> RFC 6238 TOTP</label>
+                </div>
+              </div>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <span class="window-title">服务端启动命令</span>
+                <button class="copy-btn" type="button" data-copy-target="deployCmdOut">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span data-copy-label>复制</span>
+                </button>
+              </div>
+              <pre class="code-body" id="deployCmdOut"></pre>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <span class="window-title">就绪探针与 AWS SigV4 上传</span>
+                <button class="copy-btn" type="button" data-copy-target="sigv4CmdOut">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span data-copy-label>复制</span>
+                </button>
+              </div>
+              <pre class="code-body" id="sigv4CmdOut"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CAPABILITIES -->
+    <section id="capabilities" class="section" aria-labelledby="capTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">生产级架构</span>
+            <h2 id="capTitle">单二进制内置六大加固存储能力</h2>
+            <p class="section-sub">从 RFC 9112 防走私 L7 接入到 Reed-Solomon 分片自愈与内联 SVG 后台，全链路 100% 纯 Lin 编译，零 C FFI 依赖。</p>
+          </div>
+          <span class="pill pill-pure">32/32 测试全过 &middot; default / --opt speed / --race</span>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+              <span class="feature-metric">5.9 &mu;s · 24.6 MB/s</span>
+            </div>
+            <h3><code>smart-http ^0.2.0</code> L7 接入层</h3>
+            <p>严格遵循 RFC 9112 拦截 <code>CL+TE</code>、重复 <code>Host</code>、obs-fold 与 CRLF 注入；有界流式上传超限返回 <code>413 EntityTooLarge</code> 并在请求结束后清零缓冲区；<code>RequestCtxPool</code> 复用前显式擦除 SigV4 <code>Authorization</code> 头与会话 Cookie。</p>
+            <div class="feature-foot">src/ingress/smart_ingress.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge emerald"><svg class="icon"><use href="#i-layers"></use></svg></div>
+              <span class="feature-metric">4.58 GB/s · 0 B 分配</span>
+            </div>
+            <h3>RS(4+2) 纠删码与 Bit-rot 自愈</h3>
+            <p>通过 <code>lin-community/erasure</code>（<code>GF(2^8)</code> SIMD）将对象切分为 4 数据片 + 2 校验片原子落盘至 <code>d0..d5</code>（<code>fsync + rename</code>），每片带 SHA-256 与 CRC32C 校验，重启自动清理孤儿 <code>.tmp.*</code>，容忍任意 2 盘缺片或静默字节翻转并支持 <code>HealObject</code>/<code>HealBucket</code>。</p>
+            <div class="feature-foot">src/storage/erasure_store.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge teal"><svg class="icon"><use href="#i-shield"></use></svg></div>
+              <span class="feature-metric">8.5 &mu;s · 45 B / 1 alloc</span>
+            </div>
+            <h3>AWS SigV4、WORM 与分段上传</h3>
+            <p>完整支持 SigV4 规范签名、<code>UNSIGNED-PAYLOAD</code>、&plusmn;15 分钟时钟偏移窗口与预签名 URL（<code>1..604800s</code>），审计日志自动调用 <code>RedactSigV4Secrets</code> 脱敏；支持 WORM <code>COMPLIANCE</code>/<code>GOVERNANCE</code>、<code>Range</code> 206/416、<code>If-None-Match</code> 304 与 UUIDv7 分段上传（合并前逐段校验磁盘 SHA-256）。</p>
+            <div class="feature-foot">src/auth/sigv4.lin · src/api/s3_api.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge amber"><svg class="icon"><use href="#i-lock"></use></svg></div>
+              <span class="feature-metric">TLS 1.3 + 国密 TLCP 1.1</span>
+            </div>
+            <h3>原生 TLS 1.3 与国密 SM2 双证书</h3>
+            <p><code>S3TlsManager</code> 在安装阶段 fail-closed 严格校验 X.509 与 GM/T 0024 双证书 KeyUsage 分离（<code>tlcp.VerifyDualCertChainAt</code>），支持 <code>ECC_SM4_GCM_SM3</code> / <code>ECC_SM4_CBC_SM3</code>、零停机证书热切快照，剥离伪造 <code>x-tls-client-cn</code> 并为加密后台自动加签 <code>Secure</code> Cookie。</p>
+            <div class="feature-foot">src/tls/tls_listener.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge"><svg class="icon"><use href="#i-cube"></use></svg></div>
+              <span class="feature-metric">AES-256-GCM · Argon2id</span>
+            </div>
+            <h3>加密 WAL 持久化子 IAM</h3>
+            <p>子 AccessKey 的创建、启停与吊销先经 <code>storage.WalWriter</code> 刷盘至 <code>iam.wal</code>，以 AES-256-GCM（12B 随机 nonce + <code>op|accessKey</code> AAD，密钥用后 <code>cipher.Zeroize()</code>）加密落盘；<code>prod</code> 模式零硬编码密码、Argon2id + 原子防重放 TOTP 与 CRC32C <code>audit.wal</code>。</p>
+            <div class="feature-foot">src/auth/iam.lin · src/auth/redact.lin</div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-top">
+              <div class="icon-badge emerald"><svg class="icon"><use href="#i-code"></use></svg></div>
+              <span class="feature-metric">34.2 &mu;s · 零 CDN</span>
+            </div>
+            <h3>零 CDN 嵌入式 Web 管理后台</h3>
+            <p>组合 <code>loom-ui</code>、<code>svg ^0.1.0</code>、<code>icons ^0.1.0</code> 与 <code>chart ^0.2.1</code>，零外部 CDN；每次响应生成独立 CSPRNG CSP Nonce（<code>default-src 'none'</code>）、<code>X-Frame-Options: DENY</code>、<code>HttpOnly; SameSite=Strict</code> Cookie 与恒定时间 CSRF，内联渲染 <code>d0..d5</code> 磁盘健康度与吞吐 SVG 图表。</p>
+            <div class="feature-foot">src/console/console.lin · MAX_CONSOLE_SESSIONS = 1024</div>
+          </article>
+        </div>
+
+        <div class="arch-panel">
+          <div class="arch-panel-head">
+            <div>
+              <h3><code>src/</code> 无环 DAG 分层架构</h3>
+              <p>从强类型错误到底层纠删码与 <code>SmartS3Server</code> HTTP/TLS/TLCP 接入的单向清晰边界。</p>
+            </div>
+            <span class="pill">相较 0.3.9：0 breaking</span>
+          </div>
+          <div class="arch-flow">
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 0</span>
+              <strong>core 与 auth</strong>
+              <p><code>core/errors.lin</code>、加密 <code>iam.wal</code>、Argon2id/TOTP、SigV4 与 <code>RedactSigV4Secrets</code></p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 1</span>
+              <strong>storage</strong>
+              <p><code>erasure_store.lin</code>（<code>d0..d5</code> <code>RS(4+2)</code>）与 <code>multipart.lin</code>（UUIDv7 暂存与校验）</p>
+            </div>
+            <div class="arch-stage">
+              <span class="stage-num">LAYER 2</span>
+              <strong>api 与 console</strong>
+              <p>S3 XML API、WORM 对象锁、<code>/healthz</code>、<code>/readyz</code>、<code>/metrics</code>、零 CDN <code>/_console</code></p>
+            </div>
+            <div class="arch-stage highlight">
+              <span class="stage-num">LAYER 3</span>
+              <strong>tls 与 smart_ingress</strong>
+              <p><code>S3TlsManager</code>（TLS 1.3/mTLS 与 TLCP 1.1）与 <code>SmartS3Server</code> 流式接入层</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS -->
+    <section id="benchmarks" class="section alternate" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">实测验证数据 · v0.3.10</span>
+            <h2 id="benchTitle">微基准与 63.07s 并发故障注入压测</h2>
+            <p class="section-sub">实测环境：<code>aarch64-macos</code>，<code>lin 0.22.0</code>（<code>--opt speed</code>），所有数据均直接取自仓库验证记录。</p>
+          </div>
+        </div>
+
+        <div class="bench-kpi-grid">
+          <div class="bench-kpi">
+            <code>RS(4+2) + CRC32C (1 MB)</code>
+            <strong>4.58 <small>GB/s</small></strong>
+            <span>213.1 &mu;s 中位数 · <code>0 B / 0 allocs</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>smart-http S3 接入层</code>
+            <strong>5.9 <small>&mu;s</small></strong>
+            <span>24.6 MB/s · 含 <code>RequestCtxPool</code> 清零</span>
+          </div>
+          <div class="bench-kpi">
+            <code>63.07s 并发 SigV4 压测</code>
+            <strong>76,284 <small>次请求</small></strong>
+            <span>1,209 ops/sec · 231.11 MiB · <code>p50=1.37 ms</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>压测峰值内存与错误</code>
+            <strong>49.05 <small>MiB</small></strong>
+            <span>峰值 RSS · <code>0</code> 异常错误、崩溃或密钥泄漏</span>
+          </div>
+        </div>
+
+        <div class="table-wrap" role="region" aria-label="微基准数据表" tabindex="0">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">微基准（<code>lin bench --opt speed --samples 3 --time 100ms .</code>）</th>
+                <th scope="col" class="num">中位数</th>
+                <th scope="col" class="num">吞吐</th>
+                <th scope="col" class="num">内存 / 分配</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchErasure4_2EncodeAndCrc32c1MB</code></td>
+                <td class="num">213.1 &mu;s</td>
+                <td class="num">4.58 GB/s</td>
+                <td class="num">0 B / 0 allocs</td>
+              </tr>
+              <tr>
+                <td><code>BenchSmartHttpS3IngressConnEngineZeroize</code></td>
+                <td class="num">5.9 &mu;s</td>
+                <td class="num">24.6 MB/s</td>
+                <td class="num">1.4 KB / 14 allocs</td>
+              </tr>
+              <tr>
+                <td><code>BenchSigV4SignAndVerify</code></td>
+                <td class="num">8.5 &mu;s</td>
+                <td class="num">4.9 MB/s</td>
+                <td class="num">45 B / 1 alloc</td>
+              </tr>
+              <tr>
+                <td><code>BenchConsoleInlineSvgChartsAndIcons</code></td>
+                <td class="num">34.2 &mu;s</td>
+                <td class="num">&mdash;</td>
+                <td class="num">14.9 KB / 35 allocs</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="soak-note">
+          <strong>并发压测与故障注入（63.07s，8 并发 TCP 长连接，<code>--opt speed</code>，<code>aarch64-macos</code>）：</strong>
+          完成 <code>76,284</code> 次真实 SigV4 S3 请求（<code>1,209 ops/sec</code>，<code>231.11 MiB</code> 吞吐），延迟 <code>p50=1.37 ms</code>、<code>p95=27.70 ms</code>、<code>p99=48.10 ms</code>，峰值 RSS <code>49.05 MiB</code>，<code>0</code> 异常错误/崩溃/泄漏；注入并验证 <code>2,378</code> 次损坏 ETag 拒绝与恢复、<code>2,378</code> 次缺段拒绝、<code>2,378</code> 次中止分段清理、<code>598</code> 次 RS(4+2) 物理缺片+比特翻转自愈、<code>1,192</code> 次路径穿越拦截、<code>2,384</code> 次 <code>/healthz</code>+<code>/readyz</code> 探针与降级 <code>503&rarr;200</code> 恢复，以及 <code>0</code> 次 <code>audit.wal</code> 密钥泄漏。<em>如实说明：本版本未运行 24 小时 <code>x86_64-linux</code> 长稳测试。</em>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESOURCES -->
+    <section id="resources" class="section" aria-labelledby="resTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">专题对比与 AI 检索</span>
+            <h2 id="resTitle">选型对比、实战部署与 Agent 文档</h2>
+          </div>
+        </div>
+        <div class="resources-grid">
+          <article class="resource-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-layers"></use></svg></div>
+            <h3>Lin-S3 对比 MinIO、Ceph RGW 与 Garage</h3>
+            <p>围绕内存占用、纠删码、国密 GM/T 0024 TLCP 1.1 合规、进程内嵌入以及单机与多节点集群边界展开坦诚对比。</p>
+            <div class="resource-actions">
+              <a class="text-link" href="../vs/minio-ceph-garage/">阅读对比页 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge emerald"><svg class="icon"><use href="#i-book"></use></svg></div>
+            <h3>纠删码自愈、SigV4 与 TLS/TLCP 实战指南</h3>
+            <p>详解 <code>d0..d5</code> RS(4+2) 目录布局、Bit-rot 自愈、SigV4 预签名 URL、分段上传、WORM 锁与 TLS 1.3 / 国密双证书部署。</p>
+            <div class="resource-actions">
+              <a class="text-link" href="../guides/erasure-and-sigv4/">阅读实战指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge teal"><svg class="icon"><use href="#i-code"></use></svg></div>
+            <h3>面向 AI 编程助手的 llms.txt</h3>
+            <p>结构化纯文本摘要，汇总 Lin-S3 v0.3.10 CLI 参数、导出符号、安全机制与实测基准，方便 LLM 快速检索。</p>
+            <div class="resource-actions">
+              <a class="text-link" href="../llms.txt">查看 llms.txt <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="#top">
+        <img src="../assets/logo.svg" alt="" width="28" height="28">
+        <div>
+          <strong>Lin-S3 0.3.10</strong>
+          <span>100% 纯 Lin &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="页脚导航">
+        <a href="../">English</a>
+        <a href="../vs/minio-ceph-garage/">对比 MinIO / Ceph / Garage</a>
+        <a href="../guides/erasure-and-sigv4/">纠删码与 SigV4 指南</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/lindb/" target="_blank" rel="noopener noreferrer">LinDB</a>
+        <a href="https://lin-community.github.io/lin-redis/" target="_blank" rel="noopener noreferrer">Lin-Redis</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        <a href="https://github.com/lin-community/lin-s3" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../index.js"></script>
+</body>
+</html>

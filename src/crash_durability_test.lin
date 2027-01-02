@@ -1,0 +1,121 @@
+//! Crash-recovery, partial-write, orphaned `.tmp.*` purge, and corrupt-object fault tests for `lin-s3`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import lin_s3.storage
+import std.fs
+import std.hash
+import std.testing
+
+fun MakeCrashTestPayload(size: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push((i * 53 + seed * 19 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestOrphanedTmpFilesPurgedOnRestartWithoutCorruptingObjects(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let store = t.AssertOk(ErasureStore.Open(dir))
+	t.AssertOk(store.CreateBucket("crash-bkt"))
+
+	let payload = MakeCrashTestPayload(8192, 7)
+	let origSha = hash.Sha256Hex(payload.AsSlice())
+	_ = t.AssertOk(store.PutObject("crash-bkt", "docs/report.bin", payload, PutObjectOptions{}))
+
+	// Simulate interrupted mid-write crash leaving orphaned `.tmp.*` files across multiple disks.
+	let orphanShardTmp = store.ShardPath(0, "crash-bkt", "docs/report.bin") + ".tmp.partial-crash-1"
+	let orphanMetaTmp = store.MetaPath(1, "crash-bkt", "docs/report.bin") + ".tmp.partial-crash-2"
+	let orphanGhostTmp = store.MetaPath(2, "crash-bkt", "docs/ghost.bin") + ".tmp.partial-crash-3"
+	t.AssertOk(fs.WriteBytes(orphanShardTmp, b"partial-unflushed-shard"))
+	t.AssertOk(fs.WriteBytes(orphanMetaTmp, b"{\"bucket\":\"crash-bkt\",\"truncated\":"))
+	t.AssertOk(fs.WriteBytes(orphanGhostTmp, b"{\"bucket\":\"crash-bkt\",\"key\":\"docs/ghost.bin\""))
+
+	// Re-open store (crash recovery): orphaned `.tmp.*` files must be purged and real object intact.
+	let reopened = t.AssertOk(ErasureStore.Open(dir))
+	t.Assert(!fs.Exists(orphanShardTmp))
+	t.Assert(!fs.Exists(orphanMetaTmp))
+	t.Assert(!fs.Exists(orphanGhostTmp))
+
+	let listed = t.AssertOk(reopened.ListObjectsV2("crash-bkt", "", "", "", 100))
+	t.Equal(listed.contents.Len(), 1)
+	t.Equal(listed.contents[0].key, "docs/report.bin")
+
+	let got = t.AssertOk(reopened.GetObject("crash-bkt", "docs/report.bin", true))
+	t.Equal(hash.Sha256Hex(got.data.AsSlice()), origSha)
+}
+
+@Test
+fun TestCorruptAndTruncatedMetaAndShardsRecoverOnRestartAndFailClosedAboveQuorum(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let store = t.AssertOk(ErasureStore.Open(dir))
+	t.AssertOk(store.CreateBucket("meta-crash"))
+
+	let payload = MakeCrashTestPayload(16384, 13)
+	let origSha = hash.Sha256Hex(payload.AsSlice())
+	let meta = t.AssertOk(store.PutObject("meta-crash", "ledger/state.dat", payload, PutObjectOptions{}))
+
+	// Corrupt disk 0 metadata to 0-byte truncation and disk 1 metadata to malformed JSON,
+	// AND truncate shard 0 and shard 1 to simulate a torn write on 2 disks (within m=2 tolerance).
+	t.AssertOk(fs.WriteBytes(store.MetaPath(0, "meta-crash", "ledger/state.dat"), b""))
+	t.AssertOk(fs.WriteBytes(store.MetaPath(1, "meta-crash", "ledger/state.dat"), b"{corrupt json"))
+	t.AssertOk(fs.WriteBytes(store.ShardPath(0, "meta-crash", "ledger/state.dat"), b"short"))
+	t.AssertOk(fs.WriteBytes(store.ShardPath(1, "meta-crash", "ledger/state.dat"), b""))
+
+	// Cold restart recovers object metadata from surviving healthy disks d2..d5.
+	let recovered = t.AssertOk(ErasureStore.Open(dir))
+	let head = t.AssertOk(recovered.HeadObject("meta-crash", "ledger/state.dat"))
+	t.Equal(head.etag, meta.etag)
+
+	// Reading with auto-heal reconstructs the 2 torn shards and rewrites synced shard + metadata copies.
+	let readRes = t.AssertOk(recovered.GetObject("meta-crash", "ledger/state.dat", true))
+	t.Assert(readRes.reconstructed)
+	t.Equal(readRes.healedShards, 2)
+	t.Equal(hash.Sha256Hex(readRes.data.AsSlice()), origSha)
+
+	// Verify disks 0 and 1 now hold valid SHA-256-matching shards and valid metadata JSON.
+	let s0 = t.AssertOk(fs.ReadBytes(recovered.ShardPath(0, "meta-crash", "ledger/state.dat")))
+	let s1 = t.AssertOk(fs.ReadBytes(recovered.ShardPath(1, "meta-crash", "ledger/state.dat")))
+	t.Equal(hash.Sha256Hex(s0.AsSlice()), meta.shardSha256[0])
+	t.Equal(hash.Sha256Hex(s1.AsSlice()), meta.shardSha256[1])
+
+	// Exceeding m=2 tolerance (3 truncated shards) MUST fail closed with 500.
+	t.AssertOk(fs.WriteBytes(recovered.ShardPath(0, "meta-crash", "ledger/state.dat"), b"torn0"))
+	t.AssertOk(fs.WriteBytes(recovered.ShardPath(2, "meta-crash", "ledger/state.dat"), b""))
+	t.AssertOk(fs.WriteBytes(recovered.ShardPath(4, "meta-crash", "ledger/state.dat"), b"torn4"))
+	let err = t.AssertErr(recovered.GetObject("meta-crash", "ledger/state.dat", true))
+	t.Equal(err.status, 500)
+}
+
+@Test
+fun TestMultipartCompleteFailsClosedOnMissingOrCorruptStagedPart(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let store = t.AssertOk(ErasureStore.Open(dir))
+	t.AssertOk(store.CreateBucket("mp-crash"))
+	let mp = t.AssertOk(MultipartManager.Open(dir))
+
+	let upId = t.AssertOk(mp.Initiate(store, "mp-crash", "uploads/video.bin", PutObjectOptions{}))
+	let part1 = MakeCrashTestPayload(4096, 3)
+	let part2 = MakeCrashTestPayload(4096, 5)
+	let et1 = t.AssertOk(mp.UploadPart("mp-crash", "uploads/video.bin", upId, 1, part1))
+	let et2 = t.AssertOk(mp.UploadPart("mp-crash", "uploads/video.bin", upId, 2, part2))
+	let rawEt1 = et1.Slice(1, et1.Len() - 1)
+	let rawEt2 = et2.Slice(1, et2.Len() - 1)
+
+	// Simulate crash loss of staged part 2 on disk before CompleteMultipartUpload.
+	t.AssertOk(fs.Remove(mp.PartPath(upId, 2)))
+	let specs: List[CompletedPartSpec] = [
+		CompletedPartSpec{ partNumber: 1; etag: rawEt1 },
+		CompletedPartSpec{ partNumber: 2; etag: rawEt2 },
+	]
+	let compErr = t.AssertErr(mp.Complete(store, "mp-crash", "uploads/video.bin", upId, specs))
+	t.Assert(compErr.status >= 400)
+
+	// Object MUST NOT be published in the store after failed Complete.
+	let headErr = t.AssertErr(store.HeadObject("mp-crash", "uploads/video.bin"))
+	t.Equal(headErr.status, 404)
+}

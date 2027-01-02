@@ -257,10 +257,37 @@ fun AtomicWriteBytes(targetPath: String, data: Slice[U8]) -> Unit ! s3_core.S3Er
 		}
 	}
 	let tmpPath = targetPath + ".tmp." + uuid.NewV7().ToString()
-	match fs.WriteBytes(tmpPath, data) {
-		.Ok(_) => {}
-		.Err(e) => return .Err(s3_core.S3Error.Internal("temp write failed: " + e.ToString()))
+	var f = match fs.File.Create(tmpPath) {
+		.Ok(file) => file
+		.Err(e) => return .Err(s3_core.S3Error.Internal("temp create failed: " + e.ToString()))
 	}
+	var pos: I64 = 0
+	for pos < data.Len() {
+		match f.Write(data[pos..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					f.Close()
+					_ = fs.Remove(tmpPath)
+					return .Err(s3_core.S3Error.Internal("temp short write"))
+				}
+				pos += n
+			}
+			.Err(e) => {
+				f.Close()
+				_ = fs.Remove(tmpPath)
+				return .Err(s3_core.S3Error.Internal("temp write failed: " + e.ToString()))
+			}
+		}
+	}
+	match f.Sync() {
+		.Ok(_) => {}
+		.Err(e) => {
+			f.Close()
+			_ = fs.Remove(tmpPath)
+			return .Err(s3_core.S3Error.Internal("temp fsync failed: " + e.ToString()))
+		}
+	}
+	f.Close()
 	match fs.Rename(tmpPath, targetPath) {
 		.Ok(_) => .Ok(.())
 		.Err(e) => {

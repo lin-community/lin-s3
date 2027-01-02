@@ -224,8 +224,36 @@ pub fun FormatIso8601Utc(unixSec: I64) -> String {
 	let min = rem % 3600 / 60
 	let s = rem % 60
 	let ymd = CivilFromUnixDays(days)
-	PadFour(ymd.0) + "-" + PadTwo(ymd.1) + "-" + PadTwo(ymd.2) + "T" + PadTwo(hour) + ":" +
-		PadTwo(min) + ":" + PadTwo(s) + "Z"
+	let y = if ymd.0 < 0 {
+		0
+	} else if ymd.0 > 9999 {
+		9999
+	} else {
+		ymd.0
+	}
+	let buf: Array[U8, 20] = [
+		(b'0' as I64 + y / 1000 % 10) as U8,
+		(b'0' as I64 + y / 100 % 10) as U8,
+		(b'0' as I64 + y / 10 % 10) as U8,
+		(b'0' as I64 + y % 10) as U8,
+		b'-',
+		(b'0' as I64 + ymd.1 / 10 % 10) as U8,
+		(b'0' as I64 + ymd.1 % 10) as U8,
+		b'-',
+		(b'0' as I64 + ymd.2 / 10 % 10) as U8,
+		(b'0' as I64 + ymd.2 % 10) as U8,
+		b'T',
+		(b'0' as I64 + hour / 10 % 10) as U8,
+		(b'0' as I64 + hour % 10) as U8,
+		b':',
+		(b'0' as I64 + min / 10 % 10) as U8,
+		(b'0' as I64 + min % 10) as U8,
+		b':',
+		(b'0' as I64 + s / 10 % 10) as U8,
+		(b'0' as I64 + s % 10) as U8,
+		b'Z',
+	]
+	String.FromBytes(buf.AsSlice())
 }
 
 pub fun ParseFixedDigits(s: String, start: I64, len: I64) -> ?I64 {

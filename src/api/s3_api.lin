@@ -242,7 +242,7 @@ def S3Server {
 					status = 206
 					rangeStart = br.start
 					rangeCount = br.end - br.start + 1
-					contentRange = "bytes " + br.start.ToString() + "-" + br.end.ToString() + "/" + headMeta.size.ToString()
+					contentRange = FormatContentRange(br.start, br.end, headMeta.size)
 				}
 				.Err(re) => {
 					return .Ok(.Some(.InvalidRange(headMeta.size, re)))
@@ -336,4 +336,15 @@ def S3Server {
 			telemetry: tel
 		}
 	}
+}
+
+fun FormatContentRange(start: I64, end: I64, totalSize: I64) -> String {
+	let sb = StringBuilder.WithCapacity(48)
+	sb.Append("bytes ")
+	sb.AppendI64(start)
+	sb.AppendByte(b'-')
+	sb.AppendI64(end)
+	sb.AppendByte(b'/')
+	sb.AppendI64(totalSize)
+	sb.Build()
 }

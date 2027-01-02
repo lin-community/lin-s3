@@ -175,6 +175,9 @@ def ErasureStore {
 			let fullPath = path.Path.New(dir).Join(name).AsString()
 			if fs.IsDir(fullPath) {
 				self.ScanBucketMetaDir(diskIdx, bucket, fullRel, out)
+			} else if FindSubstringIndex(name, ".tmp.") >= 0 {
+				// Clean up orphaned temporary files left behind by interrupted atomic writes.
+				_ = fs.Remove(fullPath)
 			} else if name.EndsWith(".meta.json") {
 				if let .Ok(raw) = fs.ReadText(fullPath) {
 					if let .Ok(meta) = DecodeObjectMetaJson(raw) {

@@ -38,7 +38,7 @@ pub struct S3IngressConfig {
 	/// direct RS-to-`WriteVectoredPair` binary handoff). Defaults to 64 KiB.
 	pub sendFileThresholdBytes: I64 = 65_536
 	/// Outbound `Server` header stamped by `smart-http`.
-	pub serverHeader: String = "lin-s3/0.3.6"
+	pub serverHeader: String = "lin-s3/0.3.8"
 }
 
 def S3IngressConfig {
@@ -215,7 +215,7 @@ fun CanonicalLowerHeaderName(name: String) -> String {
 /// stripping untrusted `x-tls-client-cn`, and stamping verified mTLS/TLCP `PeerSubject()`.
 pub fun RequestCtxToS3Request(ctx: smart_http.RequestCtx, bodyBytes: Slice[U8]) -> http.Request {
 	let rawHdrs = ctx.Headers()
-	let headers: Map[String, String] = [:]
+	let headers = Map[String, String].WithCapacity(rawHdrs.Len() + 2)
 	var hasHost = false
 	var i: I64 = 0
 	for i < rawHdrs.Len() {

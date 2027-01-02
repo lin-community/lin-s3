@@ -404,11 +404,16 @@ pub fun SignRequestV4(
 	let sigRaw = SignCanonicalDigest(secretKey, amzDate.Bytes(), dateStamp.Bytes(), region.Bytes(), canonDigest)
 	var sigHex: Array[U8, 64] = Array.Zero()
 	WriteHexLower32(sigHex.AsSlice(), 0, sigRaw)
-	let scope = dateStamp + "/" + region + "/s3/aws4_request"
-	let auth = "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + scope +
-		", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=" +
-		String.FromBytes(sigHex.AsSlice())
-	headers.Set("Authorization", auth)
+	let sb = StringBuilder.WithCapacity(128 + accessKey.Len() + region.Len())
+	sb.Append("AWS4-HMAC-SHA256 Credential=")
+	sb.Append(accessKey)
+	sb.AppendByte(b'/')
+	sb.Append(dateStamp)
+	sb.AppendByte(b'/')
+	sb.Append(region)
+	sb.Append("/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
+	sb.AppendSlice(sigHex.AsSlice())
+	headers.Set("Authorization", sb.Build())
 	headers
 }
 
@@ -425,10 +430,16 @@ pub fun PresignPathV4(
 ) -> String {
 	let amzDate = FormatAmzDate(nowUnix)
 	let dateStamp = amzDate.Slice(0, 8)
-	let scope = dateStamp + "/" + region + "/s3/aws4_request"
+	let credSb = StringBuilder.WithCapacity(accessKey.Len() + region.Len() + 32)
+	credSb.Append(accessKey)
+	credSb.AppendByte(b'/')
+	credSb.Append(dateStamp)
+	credSb.AppendByte(b'/')
+	credSb.Append(region)
+	credSb.Append("/s3/aws4_request")
 	let pairs: List[struct(String, String)] = [
 		.("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
-		.("X-Amz-Credential", accessKey + "/" + scope),
+		.("X-Amz-Credential", credSb.Build()),
 		.("X-Amz-Date", amzDate),
 		.("X-Amz-Expires", expiresSec.ToString()),
 		.("X-Amz-SignedHeaders", "host"),
@@ -442,6 +453,12 @@ pub fun PresignPathV4(
 	let sigRaw = SignCanonicalDigest(secretKey, amzDate.Bytes(), dateStamp.Bytes(), region.Bytes(), canonDigest)
 	var sigHex: Array[U8, 64] = Array.Zero()
 	WriteHexLower32(sigHex.AsSlice(), 0, sigRaw)
-	let qs = CanonicalQueryString(pairs, "") + "&X-Amz-Signature=" + String.FromBytes(sigHex.AsSlice())
-	rawPath + "?" + qs
+	let qs = CanonicalQueryString(pairs, "")
+	let outSb = StringBuilder.WithCapacity(rawPath.Len() + qs.Len() + 82)
+	outSb.Append(rawPath)
+	outSb.AppendByte(b'?')
+	outSb.Append(qs)
+	outSb.Append("&X-Amz-Signature=")
+	outSb.AppendSlice(sigHex.AsSlice())
+	outSb.Build()
 }

@@ -172,7 +172,7 @@ def S3Server {
 					.Ok(br) => {
 						status = 206
 						payloadSlice = readRes.data.AsSlice()[br.start..br.end + 1]
-						contentRange = "bytes " + br.start.ToString() + "-" + br.end.ToString() + "/" + meta.size.ToString()
+						contentRange = FormatContentRange(br.start, br.end, meta.size)
 					}
 					.Err(re) => {
 						let r416 = ErrorXmlResponse(re, reqId)
@@ -189,7 +189,7 @@ def S3Server {
 			hdrs.Set("Accept-Ranges", "bytes")
 			hdrs.Set("Last-Modified", meta.lastModifiedIso)
 			hdrs.Set("x-amz-request-id", reqId)
-			hdrs.Set("Server", "lin-s3/0.3.6")
+			hdrs.Set("Server", "lin-s3/0.3.8")
 			if contentRange.Len() > 0 {
 				hdrs.Set("Content-Range", contentRange)
 			}

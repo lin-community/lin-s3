@@ -2,7 +2,7 @@
 
 # lin-s3
 
-生产级 100% 纯 Lin S3 兼容对象存储系统（`v0.3.8`），接入 `smart-http ^0.2.0` 高性能 L7 接入层（严格 RFC 9112 防走私、有界流式分段上传、无限长连接与 `RequestCtxPool` 零泄漏 SigV4 授权头显式清零），内置 `k=4, m=2` Reed-Solomon 纠删码、SHA-256 Bit-rot 自动检测与自愈、`fsync + rename` 原子持久化、AWS SigV4 与预签名 URL、分段上传、WORM 对象锁、原生 TLS 1.3（含双向 mTLS）与国密 GM/T 0024 SM2 双证书 TLCP 1.1 终结、WAL 加密持久化 Argon2id/TOTP IAM、Prometheus 指标与零 CDN `svg`/`icons`/`chart`/`loom-ui` Web 管理后台。
+生产级 100% 纯 Lin S3 兼容对象存储系统（`v0.3.9`），接入 `smart-http ^0.2.0` 高性能 L7 接入层（严格 RFC 9112 防走私、有界流式分段上传、无限长连接与 `RequestCtxPool` 零泄漏 SigV4 授权头显式清零），内置 `k=4, m=2` Reed-Solomon 纠删码、SHA-256 Bit-rot 自动检测与自愈、`fsync + rename` 原子持久化、AWS SigV4 与预签名 URL、分段上传、WORM 对象锁、原生 TLS 1.3（含双向 mTLS）与国密 GM/T 0024 SM2 双证书 TLCP 1.1 终结、WAL 加密持久化 Argon2id/TOTP IAM、Prometheus 指标与零 CDN `svg`/`icons`/`chart`/`loom-ui` Web 管理后台。
 
 ## 安装
 
@@ -10,7 +10,7 @@
 
 ```toml
 [dependencies]
-lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.8" }
+lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.9" }
 ```
 
 ## 分层目录结构（`src/` 无环 DAG）
@@ -33,7 +33,7 @@ lin-s3/
     └── ingress/smart_ingress.lin # smart-http ^0.2.0 S3 HTTP/TLS/TLCP 流式接入适配层
 ```
 
-## 核心能力（v0.3.8）
+## 核心能力（v0.3.9）
 
 - **`smart-http ^0.2.0` 高性能 S3 L7 接入层（`src/ingress/smart_ingress.lin`）**：
   - 提供 `SmartS3Server`（`BindHttp`、`BindTls`、`BindTlcp`）、`SmartS3Handler`（实现 `smart_http.HttpHandler`）与 `S3StreamUploadDispatcher`（有界流式请求体分发器）。
@@ -70,7 +70,7 @@ lin run ./cmd/lin-s3 -- \
 
 如需同时启用国密 TLCP 1.1 监听，可额外指定 `--tlcp-listen 0.0.0.0:9444` 及 `--tlcp-sign-cert`/`--tlcp-sign-key`/`--tlcp-enc-cert`/`--tlcp-enc-key`（私钥为 32 字节原始 SM2 标量）。
 
-## 验证与基准（v0.3.8）
+## 验证与基准（v0.3.9）
 
 验证环境：`aarch64-macos`（`lin 0.22.0`）：
 

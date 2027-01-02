@@ -1,0 +1,5 @@
+//! Process-signal shutdown guard re-exports for `lin-s3`.
+
+@file:When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
+
+pub import lin_s3.ingress { InstallSignalShutdown; SignalShutdownGuard; StartSignalShutdownLoop }

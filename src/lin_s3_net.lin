@@ -1,0 +1,20 @@
+//! Network- and thread-gated TLS/TLCP and HTTP server re-exports for `lin-s3`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+pub import lin_s3.ingress { SmartS3Server }
+
+pub import lin_s3.tls {
+	LoadTlcpConfigFromFiles
+	LoadTls13ConfigFromFiles
+	ParseS3Http1Request
+	ParsedTlsHttp1
+	S3TlcpServer
+	S3TlsManager
+	S3TlsServer
+	SerializeS3Http1ResponseInto
+	TLS_MAX_HEADERS
+	TLS_MAX_HEADER_LINE_BYTES
+	TLS_MAX_KEEPALIVE_REQUESTS
+	TLS_MAX_REQUEST_LINE_BYTES
+}

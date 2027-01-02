@@ -1,4 +1,4 @@
-//! `lin-s3` CLI binary: pure-Lin S3-compatible object storage daemon (`v0.3.8`) powered by
+//! `lin-s3` CLI binary: pure-Lin S3-compatible object storage daemon (`v0.3.9`) powered by
 //! `smart-http ^0.1.0` L7 ingress (RFC 9112 anti-smuggling, bounded streaming multipart uploads,
 //! unlimited keep-alive, zero-leak `RequestCtxPool`), `k=4, m=2` RS erasure coding,
 //! native TLS 1.3 (+mTLS) & GM/T 0024 SM2 dual-cert TLCP 1.1 termination, WAL-persisted IAM,
@@ -218,7 +218,7 @@ pub fun Main() -> I64 {
 				}
 			}
 			gmSrvOpt = .Some(gmSrv)
-			Println("lin-s3 v0.3.8 smart-http TLCP 1.1 listening on tlcp://" + tlcpListen)
+			Println("lin-s3 v0.3.9 smart-http TLCP 1.1 listening on tlcp://" + tlcpListen)
 		}
 		let sigGuard = lin_s3.InstallSignalShutdown((sigName: String) => {
 			Println("lin-s3: received " + sigName + ", shutting down gracefully...")
@@ -233,7 +233,7 @@ pub fun Main() -> I64 {
 		} else {
 			""
 		}
-		Println("lin-s3 v0.3.8 smart-http listening on https://" + listen + " (mode=" + mode +
+		Println("lin-s3 v0.3.9 smart-http listening on https://" + listen + " (mode=" + mode +
 			", data=" + dataDir + ", RS=4+2, TLS=1.3" + mtlsTag + ")")
 		if mode.ToAsciiLower() != "prod" {
 			Println("lin-s3 root access key: " + creds.0)
@@ -265,7 +265,7 @@ pub fun Main() -> I64 {
 			gmSrv.Shutdown()
 		})
 		defer sigGuard.Close()
-		Println("lin-s3 v0.3.8 smart-http listening on tlcp://" + gmAddr + " (mode=" + mode +
+		Println("lin-s3 v0.3.9 smart-http listening on tlcp://" + gmAddr + " (mode=" + mode +
 			", data=" + dataDir + ", RS=4+2, TLCP=1.1)")
 		if mode.ToAsciiLower() != "prod" {
 			Println("lin-s3 root access key: " + creds.0)
@@ -291,7 +291,7 @@ pub fun Main() -> I64 {
 		httpSrv.Shutdown()
 	})
 	defer sigGuard.Close()
-	Println("lin-s3 v0.3.8 smart-http listening on http://" + listen + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2)")
+	Println("lin-s3 v0.3.9 smart-http listening on http://" + listen + " (mode=" + mode + ", data=" + dataDir + ", RS=4+2)")
 	if mode.ToAsciiLower() != "prod" {
 		Println("lin-s3 root access key: " + creds.0)
 	}

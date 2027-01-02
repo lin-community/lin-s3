@@ -186,7 +186,7 @@ fun XmlResponse(status: I64, body: String, requestId: String) -> http.Response {
 	let hdrs: Map[String, String] = [:]
 	hdrs.Set("Content-Type", "application/xml; charset=utf-8")
 	hdrs.Set("x-amz-request-id", requestId)
-	hdrs.Set("Server", "lin-s3/0.3.8")
+	hdrs.Set("Server", "lin-s3/0.3.9")
 	http.Response{
 		status: status
 		statusText: s3_core.ReasonText(status)
@@ -202,7 +202,7 @@ pub fun ErrorXmlResponse(err: s3_core.S3Error, requestId: String) -> http.Respon
 fun EmptyResponse(status: I64, requestId: String) -> http.Response {
 	let hdrs: Map[String, String] = [:]
 	hdrs.Set("x-amz-request-id", requestId)
-	hdrs.Set("Server", "lin-s3/0.3.8")
+	hdrs.Set("Server", "lin-s3/0.3.9")
 	http.Response{
 		status: status
 		statusText: s3_core.ReasonText(status)

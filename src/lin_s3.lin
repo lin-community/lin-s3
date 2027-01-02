@@ -1,158 +1,117 @@
-//! `lin-s3` root facade re-exporting public core, storage, auth, console, api, tls, and ingress APIs
-//! via Lin 0.22.0-rc.1 unified zero-wrapper `pub alias` canonical re-exports.
-//!
-//! WORKAROUND(lin 0.22.0-rc.1): `pub import lin_s3.<submod> { ... }` currently raises false
-//! `SEM031` when compiling a root package whose `lin.toml` `[package].name` contains a hyphen
-//! (`"lin-s3"` vs import prefix `"lin_s3"`). Using `pub alias` shares the exact same
-//! `0.22.0-rc.1` unified `AliasMeta` canonical identity erasure with zero wrapper codegen.
+//! `lin-s3` root facade re-exporting public core, storage, auth, console, api, and portable ingress
+//! APIs via native `pub import` re-exports (`Lin 0.22.0`).
 
-import lin_s3.api
-import lin_s3.auth
-import lin_s3.console
-import lin_s3.core as s3_core
-import lin_s3.ingress
-import lin_s3.storage
-import lin_s3.tls as s3_tls
+pub import lin_s3.api {
+	ByteRange
+	ErrorXmlResponse
+	ParseHttpByteRange
+	RenderCompleteMultipartXml
+	RenderInitiateMultipartXml
+	RenderListBucketsXml
+	RenderListObjectsV2Xml
+	S3Metrics
+	S3ObjectGetPayload
+	S3Server
+	S3ServerConfig
+}
 
-// --- core ---
-pub alias S3Error = s3_core.S3Error
-pub alias MEMORY_LIMIT_UNLIMITED = s3_core.MEMORY_LIMIT_UNLIMITED
-pub alias ParseMemoryLimitBytes = s3_core.ParseMemoryLimitBytes
-pub alias CurrentMemoryLimit = s3_core.CurrentMemoryLimit
-pub alias ApplyMemoryLimit = s3_core.ApplyMemoryLimit
-pub alias ReasonText = s3_core.ReasonText
-pub alias ValidateBucketName = s3_core.ValidateBucketName
-pub alias SortStringList = s3_core.SortStringList
-pub alias PadTwo = s3_core.PadTwo
-pub alias PadFour = s3_core.PadFour
-pub alias CivilFromUnixDays = s3_core.CivilFromUnixDays
-pub alias UnixDaysFromCivil = s3_core.UnixDaysFromCivil
-pub alias FormatIso8601Utc = s3_core.FormatIso8601Utc
-pub alias ParseFixedDigits = s3_core.ParseFixedDigits
+pub import lin_s3.auth {
+	AccessKeyRecord
+	AuditEvent
+	BucketVisibility
+	ComputeSigV4Signature
+	ConsoleSession
+	DeriveIamWalKey
+	EncodeIamCreateWalRecord
+	FormatAmzDate
+	GetQueryParam
+	HasQueryParam
+	IAM_WAL_ENC_ROOT
+	IamBootstrapConfig
+	IamManager
+	IamRole
+	LookupHeaderCI
+	MAX_CONSOLE_SESSIONS
+	MAX_WAL_RECORD_BYTES
+	ParseAmzDate
+	ParseIso8601Utc
+	ParseQueryPairs
+	PercentDecode
+	PresignPathV4
+	RandomHex
+	SIGV4_MAX_PRESIGN_EXPIRES_SEC
+	SIGV4_MAX_SKEW_SEC
+	SigV4AuthResult
+	SigV4UriEncode
+	SignRequestV4
+	SplitByChar
+	SplitPathAndQuery
+	VerifyPresignedUrl
+	VerifySigV4Header
+}
 
-// --- storage ---
-pub alias ObjectMeta = storage.ObjectMeta
-pub alias BucketMeta = storage.BucketMeta
-pub alias ObjectReadResult = storage.ObjectReadResult
-pub alias StagedObjectFile = storage.StagedObjectFile
-pub alias ListObjectsResult = storage.ListObjectsResult
-pub alias DiskStatus = storage.DiskStatus
-pub alias HealReport = storage.HealReport
-pub alias PutObjectOptions = storage.PutObjectOptions
-pub alias ErasureStore = storage.ErasureStore
-pub alias RS_DATA_SHARDS = storage.RS_DATA_SHARDS
-pub alias RS_PARITY_SHARDS = storage.RS_PARITY_SHARDS
-pub alias RS_TOTAL_SHARDS = storage.RS_TOTAL_SHARDS
-pub alias MAX_OBJECT_BYTES = storage.MAX_OBJECT_BYTES
-pub alias MAX_LIST_KEYS = storage.MAX_LIST_KEYS
-pub alias ValidateObjectKey = storage.ValidateObjectKey
-pub alias FindSubstringIndex = storage.FindSubstringIndex
-pub alias UploadedPart = storage.UploadedPart
-pub alias CompletedPartSpec = storage.CompletedPartSpec
-pub alias MultipartUpload = storage.MultipartUpload
-pub alias MultipartManager = storage.MultipartManager
-pub alias NormalizeEtagToken = storage.NormalizeEtagToken
-pub alias ParseCompleteMultipartXml = storage.ParseCompleteMultipartXml
+pub import lin_s3.console {
+	ConsoleContext
+	ConsoleTelemetry
+	HandleConsoleRequest
+	HandleConsoleRequestSecure
+	RenderConsoleIconSvg
+	RenderDiskHealthChartSvg
+	RenderErasureResilienceChartSvg
+	RenderThroughputChartSvg
+	SanitizeConsoleSvg
+}
 
-// --- auth ---
-pub alias SigV4AuthResult = auth.SigV4AuthResult
-pub alias SIGV4_MAX_SKEW_SEC = auth.SIGV4_MAX_SKEW_SEC
-pub alias SIGV4_MAX_PRESIGN_EXPIRES_SEC = auth.SIGV4_MAX_PRESIGN_EXPIRES_SEC
-pub alias FormatAmzDate = auth.FormatAmzDate
-pub alias ParseAmzDate = auth.ParseAmzDate
-pub alias ParseIso8601Utc = auth.ParseIso8601Utc
-pub alias SigV4UriEncode = auth.SigV4UriEncode
-pub alias PercentDecode = auth.PercentDecode
-pub alias SplitPathAndQuery = auth.SplitPathAndQuery
-pub alias ParseQueryPairs = auth.ParseQueryPairs
-pub alias GetQueryParam = auth.GetQueryParam
-pub alias HasQueryParam = auth.HasQueryParam
-pub alias LookupHeaderCI = auth.LookupHeaderCI
-pub alias SplitByChar = auth.SplitByChar
-pub alias ComputeSigV4Signature = auth.ComputeSigV4Signature
-pub alias VerifySigV4Header = auth.VerifySigV4Header
-pub alias VerifyPresignedUrl = auth.VerifyPresignedUrl
-pub alias SignRequestV4 = auth.SignRequestV4
-pub alias PresignPathV4 = auth.PresignPathV4
-pub alias IamRole = auth.IamRole
-pub alias BucketVisibility = auth.BucketVisibility
-pub alias AccessKeyRecord = auth.AccessKeyRecord
-pub alias ConsoleSession = auth.ConsoleSession
-pub alias AuditEvent = auth.AuditEvent
-pub alias IamBootstrapConfig = auth.IamBootstrapConfig
-pub alias IamManager = auth.IamManager
-pub alias MAX_WAL_RECORD_BYTES = auth.MAX_WAL_RECORD_BYTES
-pub alias MAX_CONSOLE_SESSIONS = auth.MAX_CONSOLE_SESSIONS
-pub alias IAM_WAL_ENC_ROOT = auth.IAM_WAL_ENC_ROOT
-pub alias DeriveIamWalKey = auth.DeriveIamWalKey
-pub alias EncodeIamCreateWalRecord = auth.EncodeIamCreateWalRecord
-pub alias RandomHex = auth.RandomHex
+pub import lin_s3.core {
+	ApplyMemoryLimit
+	CivilFromUnixDays
+	CurrentMemoryLimit
+	FormatIso8601Utc
+	MEMORY_LIMIT_UNLIMITED
+	PadFour
+	PadTwo
+	ParseFixedDigits
+	ParseMemoryLimitBytes
+	ReasonText
+	S3Error
+	SortStringList
+	UnixDaysFromCivil
+	ValidateBucketName
+}
 
-// --- console ---
-pub alias ConsoleTelemetry = console.ConsoleTelemetry
-pub alias ConsoleContext = console.ConsoleContext
-pub alias SanitizeConsoleSvg = console.SanitizeConsoleSvg
-pub alias RenderConsoleIconSvg = console.RenderConsoleIconSvg
-pub alias RenderDiskHealthChartSvg = console.RenderDiskHealthChartSvg
-pub alias RenderErasureResilienceChartSvg = console.RenderErasureResilienceChartSvg
-pub alias RenderThroughputChartSvg = console.RenderThroughputChartSvg
-pub alias HandleConsoleRequest = console.HandleConsoleRequest
-pub alias HandleConsoleRequestSecure = console.HandleConsoleRequestSecure
+pub import lin_s3.ingress {
+	BuildS3HttpLimits
+	BuildS3HttpServerConfig
+	RequestCtxToS3Request
+	S3IngressConfig
+	S3IngressStats
+	S3StreamUploadDispatcher
+	SmartS3Handler
+	WriteS3ObjectGetToCtx
+	WriteS3ResponseToCtx
+}
 
-// --- api ---
-pub alias S3ServerConfig = api.S3ServerConfig
-pub alias S3ObjectGetPayload = api.S3ObjectGetPayload
-pub alias S3Metrics = api.S3Metrics
-pub alias S3Server = api.S3Server
-pub alias ByteRange = api.ByteRange
-pub alias ParseHttpByteRange = api.ParseHttpByteRange
-pub alias RenderListBucketsXml = api.RenderListBucketsXml
-pub alias RenderListObjectsV2Xml = api.RenderListObjectsV2Xml
-pub alias RenderInitiateMultipartXml = api.RenderInitiateMultipartXml
-pub alias RenderCompleteMultipartXml = api.RenderCompleteMultipartXml
-pub alias ErrorXmlResponse = api.ErrorXmlResponse
-
-// --- tls ---
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias ParsedTlsHttp1 = s3_tls.ParsedTlsHttp1
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias S3TlsManager = s3_tls.S3TlsManager
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias S3TlsServer = s3_tls.S3TlsServer
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias S3TlcpServer = s3_tls.S3TlcpServer
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias TLS_MAX_REQUEST_LINE_BYTES = s3_tls.TLS_MAX_REQUEST_LINE_BYTES
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias TLS_MAX_HEADERS = s3_tls.TLS_MAX_HEADERS
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias TLS_MAX_HEADER_LINE_BYTES = s3_tls.TLS_MAX_HEADER_LINE_BYTES
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias TLS_MAX_KEEPALIVE_REQUESTS = s3_tls.TLS_MAX_KEEPALIVE_REQUESTS
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias ParseS3Http1Request = s3_tls.ParseS3Http1Request
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias SerializeS3Http1ResponseInto = s3_tls.SerializeS3Http1ResponseInto
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias LoadTls13ConfigFromFiles = s3_tls.LoadTls13ConfigFromFiles
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias LoadTlcpConfigFromFiles = s3_tls.LoadTlcpConfigFromFiles
-
-// --- ingress (smart-http v0.3) ---
-pub alias S3IngressConfig = ingress.S3IngressConfig
-pub alias S3IngressStats = ingress.S3IngressStats
-pub alias SmartS3Handler = ingress.SmartS3Handler
-pub alias S3StreamUploadDispatcher = ingress.S3StreamUploadDispatcher
-@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
-pub alias SmartS3Server = ingress.SmartS3Server
-pub alias BuildS3HttpLimits = ingress.BuildS3HttpLimits
-pub alias BuildS3HttpServerConfig = ingress.BuildS3HttpServerConfig
-pub alias RequestCtxToS3Request = ingress.RequestCtxToS3Request
-pub alias WriteS3ResponseToCtx = ingress.WriteS3ResponseToCtx
-pub alias WriteS3ObjectGetToCtx = ingress.WriteS3ObjectGetToCtx
-@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
-pub alias SignalShutdownGuard = ingress.SignalShutdownGuard
-@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
-pub alias InstallSignalShutdown = ingress.InstallSignalShutdown
-@When(BuildTarget.HAS_PROCESS && BuildTarget.HAS_THREADS && (BuildTarget.OS == .Windows || BuildTarget.IS_UNIX))
-pub alias StartSignalShutdownLoop = ingress.StartSignalShutdownLoop
+pub import lin_s3.storage {
+	BucketMeta
+	CompletedPartSpec
+	DiskStatus
+	ErasureStore
+	FindSubstringIndex
+	HealReport
+	ListObjectsResult
+	MAX_LIST_KEYS
+	MAX_OBJECT_BYTES
+	MultipartManager
+	MultipartUpload
+	NormalizeEtagToken
+	ObjectMeta
+	ObjectReadResult
+	ParseCompleteMultipartXml
+	PutObjectOptions
+	RS_DATA_SHARDS
+	RS_PARITY_SHARDS
+	RS_TOTAL_SHARDS
+	StagedObjectFile
+	UploadedPart
+	ValidateObjectKey
+}

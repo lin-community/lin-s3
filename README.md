@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # lin-s3
 
-Production-grade, 100% pure-Lin S3-compatible object storage daemon (`v0.3.8`), powered by `smart-http ^0.2.0` L7 ingress (RFC 9112 request-smuggling defense, bounded streaming multipart uploads, unlimited keep-alive, and zero-leak `RequestCtxPool` SigV4 header zeroization), `k=4, m=2` Reed-Solomon erasure coding with SHA-256 bit-rot auto-healing and `fsync + rename` atomic durability, AWS SigV4 + Presigned URLs, Multipart Uploads, WORM Object Lock, TLS 1.3 (+ optional mTLS) & GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, WAL-persisted encrypted Argon2id/TOTP IAM, Prometheus metrics, and a zero-CDN `svg`/`icons`/`chart`/`loom-ui` Web Admin Console.
+Production-grade, 100% pure-Lin S3-compatible object storage daemon (`v0.3.9`), powered by `smart-http ^0.2.0` L7 ingress (RFC 9112 request-smuggling defense, bounded streaming multipart uploads, unlimited keep-alive, and zero-leak `RequestCtxPool` SigV4 header zeroization), `k=4, m=2` Reed-Solomon erasure coding with SHA-256 bit-rot auto-healing and `fsync + rename` atomic durability, AWS SigV4 + Presigned URLs, Multipart Uploads, WORM Object Lock, TLS 1.3 (+ optional mTLS) & GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, WAL-persisted encrypted Argon2id/TOTP IAM, Prometheus metrics, and a zero-CDN `svg`/`icons`/`chart`/`loom-ui` Web Admin Console.
 
 ## Installation
 
@@ -10,7 +10,7 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.8" }
+lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.9" }
 ```
 
 ## Architecture & Directory Layout (`src/` Acyclic DAG)
@@ -33,7 +33,7 @@ lin-s3/
     └── ingress/smart_ingress.lin # smart-http ^0.2.0 S3 HTTP/TLS/TLCP streaming ingress adapter
 ```
 
-## Features (v0.3.8)
+## Features (v0.3.9)
 
 - **High-Performance `smart-http ^0.2.0` S3 Ingress (`src/ingress/smart_ingress.lin`)**:
   - `SmartS3Server` (`BindHttp`, `BindTls`, `BindTlcp`), `SmartS3Handler` (`smart_http.HttpHandler`), and `S3StreamUploadDispatcher` (`smart_http.StreamBodyHandlerFn`).
@@ -96,7 +96,7 @@ lin run ./cmd/lin-s3 -- \
 
 > Note: TLCP SM2 private keys (`--tlcp-sign-key` / `--tlcp-enc-key`) expect 32 raw scalar bytes; certificates accept DER or single-block PEM.
 
-## Verification & Benchmarks (v0.3.8)
+## Verification & Benchmarks (v0.3.9)
 
 Verified on `aarch64-macos` with `lin 0.22.0`:
 

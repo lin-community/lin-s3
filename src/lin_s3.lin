@@ -39,6 +39,7 @@ pub import lin_s3.auth {
 	PercentDecode
 	PresignPathV4
 	RandomHex
+	RedactSigV4Secrets
 	SIGV4_MAX_PRESIGN_EXPIRES_SEC
 	SIGV4_MAX_SKEW_SEC
 	SigV4AuthResult

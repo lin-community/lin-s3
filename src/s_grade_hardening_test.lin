@@ -1,0 +1,359 @@
+//! S-grade hardening test suite for `lin-s3`:
+//! - Corrupt-ETag, mismatched-part-ETag, out-of-order, and on-disk bit-rotted staged part rejection
+//! - Partial & aborted multipart upload cleanup and crash-restart orphan purge recovery
+//! - `/healthz` & `/readyz` operational probe transitions (6/6 healthy, 4/6 degraded-ready, 3/6 503, recovery)
+//! - SigV4 credential/signature/cookie/password log redaction (API + `audit.wal` + error XML non-leak)
+//! - Path-traversal & invalid bucket/key fail-closed rejection across HTTP, store, and multipart APIs
+
+@file:When(BuildTarget.IS_TEST)
+
+import lin_s3.auth
+import lin_s3.storage
+import std.fs
+import std.hash
+import std.http
+import std.path
+import std.testing
+import std.time
+
+fun MakeHardeningBytes(size: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(size)
+	var i: I64 = 0
+	for i < size {
+		out.Push((i * 67 + seed * 29 + (i >> 4) * 11 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+@Test
+fun TestSGradeMultipartCorruptEtagMismatchAndStagedBitRotRejection(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let srv = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer srv.Close()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	t.Equal(srv.HandleRequest(SignedReq("PUT", "/etag-hardening", "", "", ak, sk, now)).status, 200)
+
+	// 1. Initiate upload and stage 2 distinct parts via HTTP API.
+	let initResp = srv.HandleRequest(SignedReq("POST", "/etag-hardening/archive.bin", "uploads=", "", ak, sk, now))
+	t.Equal(initResp.status, 200)
+	let uStart = storage.FindSubstringIndex(initResp.body, "<UploadId>") + 10
+	let uEnd = storage.FindSubstringIndex(initResp.body, "</UploadId>")
+	let uid = initResp.body.Slice(uStart, uEnd)
+	t.Equal(srv.multipart.ActiveUploadCount(), 1)
+
+	let p1Body = "part-one-integrity-payload-alpha-0123456789"
+	let p2Body = "part-two-integrity-payload-bravo-9876543210"
+	let p1Resp = srv.HandleRequest(SignedReq("PUT", "/etag-hardening/archive.bin", "partNumber=1&uploadId=" + uid, p1Body, ak, sk, now))
+	let p2Resp = srv.HandleRequest(SignedReq("PUT", "/etag-hardening/archive.bin", "partNumber=2&uploadId=" + uid, p2Body, ak, sk, now))
+	t.Equal(p1Resp.status, 200)
+	t.Equal(p2Resp.status, 200)
+	let e1 = auth.LookupHeaderCI(p1Resp.headers, "etag") ?? ""
+	let e2 = auth.LookupHeaderCI(p2Resp.headers, "etag") ?? ""
+
+	// 2. Corrupt ETag on part 2 via HTTP CompleteMultipartUpload -> 400 InvalidPart, object NOT published.
+	let badXml = "<CompleteMultipartUpload>" + "<Part><PartNumber>1</PartNumber><ETag>" + e1 +
+		"</ETag></Part>" +
+		#"<Part><PartNumber>2</PartNumber><ETag>"deadbeef00000000000000000000000000000000000000000000000000000000"</ETag></Part>"# +
+		"</CompleteMultipartUpload>"
+	let badResp = srv.HandleRequest(SignedReq("POST", "/etag-hardening/archive.bin", "uploadId=" + uid, badXml, ak, sk, now))
+	t.Equal(badResp.status, 400)
+	t.Assert(badResp.body.Contains("InvalidPart"))
+	t.Assert(srv.store.HeadObject("etag-hardening", "archive.bin").IsErr())
+
+	// 3. Swapped ETags (e2 for part 1, e1 for part 2) -> 400 InvalidPart.
+	let swapXml = "<CompleteMultipartUpload>" + "<Part><PartNumber>1</PartNumber><ETag>" + e2 +
+		"</ETag></Part>" + "<Part><PartNumber>2</PartNumber><ETag>" + e1 + "</ETag></Part>" +
+		"</CompleteMultipartUpload>"
+	let swapResp = srv.HandleRequest(SignedReq("POST", "/etag-hardening/archive.bin", "uploadId=" + uid, swapXml, ak, sk, now))
+	t.Equal(swapResp.status, 400)
+	t.Assert(swapResp.body.Contains("InvalidPart"))
+
+	// 4. Out-of-order and duplicate part numbers directly on MultipartManager.Complete -> 400 InvalidPartOrder.
+	let orderErr = t.AssertErr(srv.multipart.Complete(
+		srv.store,
+		"etag-hardening",
+		"archive.bin",
+		uid,
+		[CompletedPartSpec{ partNumber: 2; etag: e2 }, CompletedPartSpec{ partNumber: 1; etag: e1 }],
+	))
+	t.Equal(orderErr.code, "InvalidPartOrder")
+	let dupErr = t.AssertErr(srv.multipart.Complete(
+		srv.store,
+		"etag-hardening",
+		"archive.bin",
+		uid,
+		[CompletedPartSpec{ partNumber: 1; etag: e1 }, CompletedPartSpec{ partNumber: 1; etag: e1 }],
+	))
+	t.Equal(dupErr.code, "InvalidPartOrder")
+
+	// 5. Silent on-disk bit-rot on staged part 2 (same length, 1 bit flipped) -> Complete MUST fail closed!
+	let part2DiskPath = path.Path
+		.New(srv.multipart.StagingDir())
+		.Join(uid)
+		.Join("part-2.bin")
+		.AsString()
+	let rawPart2 = t.AssertOk(fs.ReadBytes(part2DiskPath))
+	rawPart2[0] = rawPart2[0] ^ 0x01u8
+	t.AssertOk(fs.WriteBytes(part2DiskPath, rawPart2.AsSlice()))
+
+	let validXml = "<CompleteMultipartUpload>" + "<Part><PartNumber>1</PartNumber><ETag>" + e1 +
+		"</ETag></Part>" + "<Part><PartNumber>2</PartNumber><ETag>" + e2 + "</ETag></Part>" +
+		"</CompleteMultipartUpload>"
+	let rotResp = srv.HandleRequest(SignedReq("POST", "/etag-hardening/archive.bin", "uploadId=" + uid, validXml, ak, sk, now))
+	t.Equal(rotResp.status, 400)
+	t.Assert(rotResp.body.Contains("InvalidPart"))
+	t.Assert(srv.store.HeadObject("etag-hardening", "archive.bin").IsErr())
+
+	// 6. Recovery: re-uploading part 2 restores valid staged digest and Complete succeeds byte-exact.
+	let reP2Resp = srv.HandleRequest(SignedReq("PUT", "/etag-hardening/archive.bin", "partNumber=2&uploadId=" + uid, p2Body, ak, sk, now))
+	t.Equal(reP2Resp.status, 200)
+	let okResp = srv.HandleRequest(SignedReq("POST", "/etag-hardening/archive.bin", "uploadId=" + uid, validXml, ak, sk, now))
+	t.Equal(okResp.status, 200)
+	t.Equal(srv.multipart.ActiveUploadCount(), 0)
+	t.Assert(!fs.Exists(path.Path.New(srv.multipart.StagingDir()).Join(uid).AsString()))
+	let got = srv.HandleRequest(SignedReq("GET", "/etag-hardening/archive.bin", "", "", ak, sk, now))
+	t.Equal(got.status, 200)
+	t.Equal(got.body, p1Body + p2Body)
+}
+
+@Test
+fun TestSGradePartialAndAbortedMultipartCleanupAndRestartRecovery(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let store = t.AssertOk(ErasureStore.Open(dir))
+	let mp = t.AssertOk(MultipartManager.Open(dir))
+	t.AssertOk(store.CreateBucket("mp-recovery"))
+
+	// 1. Partial upload followed by Abort removes staged dir & rejects subsequent UploadPart/Complete/Abort.
+	let abId = t.AssertOk(mp.Initiate(store, "mp-recovery", "partial/item.bin", PutObjectOptions{}))
+	let e1 = t.AssertOk(mp.UploadPart("mp-recovery", "partial/item.bin", abId, 1, MakeHardeningBytes(2048, 1)))
+	let abDir = path.Path.New(mp.StagingDir()).Join(abId).AsString()
+	t.Assert(fs.Exists(abDir))
+	t.Equal(mp.ActiveUploadCount(), 1)
+
+	t.AssertOk(mp.Abort("mp-recovery", "partial/item.bin", abId))
+	t.Assert(!fs.Exists(abDir), "aborted upload staging directory must be removed")
+	t.Equal(mp.ActiveUploadCount(), 0)
+	t.Equal(
+		t.AssertErr(mp.UploadPart("mp-recovery", "partial/item.bin", abId, 2, MakeHardeningBytes(1024, 2))).code,
+		"NoSuchUpload",
+	)
+	t.Equal(
+		t.AssertErr(mp.Complete(
+			store,
+			"mp-recovery",
+			"partial/item.bin",
+			abId,
+			[CompletedPartSpec{ partNumber: 1; etag: NormalizeEtagToken(e1) }],
+		)).code,
+		"NoSuchUpload",
+	)
+	t.Equal(t.AssertErr(mp.Abort("mp-recovery", "partial/item.bin", abId)).code, "NoSuchUpload")
+	t.Assert(store.HeadObject("mp-recovery", "partial/item.bin").IsErr())
+
+	// 2. Simulated crash mid-upload: leave active partial upload uncompleted and reopen MultipartManager.
+	let crashId = t.AssertOk(mp.Initiate(store, "mp-recovery", "partial/item.bin", PutObjectOptions{}))
+	_ = t.AssertOk(mp.UploadPart("mp-recovery", "partial/item.bin", crashId, 1, MakeHardeningBytes(3072, 9)))
+	let crashDir = path.Path.New(mp.StagingDir()).Join(crashId).AsString()
+	t.Assert(fs.Exists(crashDir))
+
+	// Restart purges orphaned partial staging directories so disk space never leaks across restarts.
+	let mpRestarted = t.AssertOk(MultipartManager.Open(dir))
+	t.Assert(!fs.Exists(crashDir), "orphaned partial multipart staging dir must be purged on startup")
+	t.Equal(mpRestarted.ActiveUploadCount(), 0)
+	t.Equal(
+		t.AssertErr(mpRestarted.UploadPart("mp-recovery", "partial/item.bin", crashId, 2, MakeHardeningBytes(512, 2))).code,
+		"NoSuchUpload",
+	)
+
+	// 3. Fresh multipart upload to the exact same key succeeds after crash recovery.
+	let freshId = t.AssertOk(mpRestarted.Initiate(store, "mp-recovery", "partial/item.bin", PutObjectOptions{}))
+	let partA = MakeHardeningBytes(4096, 21)
+	let partB = MakeHardeningBytes(4096, 22)
+	let etA = t.AssertOk(mpRestarted.UploadPart("mp-recovery", "partial/item.bin", freshId, 1, partA))
+	let etB = t.AssertOk(mpRestarted.UploadPart("mp-recovery", "partial/item.bin", freshId, 2, partB))
+	let meta = t.AssertOk(mpRestarted.Complete(store, "mp-recovery", "partial/item.bin", freshId, [
+		CompletedPartSpec{ partNumber: 1; etag: NormalizeEtagToken(etA) },
+		CompletedPartSpec{ partNumber: 2; etag: NormalizeEtagToken(etB) },
+	]))
+	t.Equal(meta.size, 8192)
+	let readBack = t.AssertOk(store.GetObject("mp-recovery", "partial/item.bin", false))
+	let combined = List[U8].WithCapacity(8192)
+	combined.AppendSlice(partA.AsSlice())
+	combined.AppendSlice(partB.AsSlice())
+	t.Equal(hash.Sha256Hex(readBack.data.AsSlice()), hash.Sha256Hex(combined.AsSlice()))
+}
+
+@Test
+fun TestSGradeHealthzAndReadyzQuorumTransitions(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let srv = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer srv.Close()
+
+	// 1. Healthy 6/6 disks -> /healthz 200, /readyz 200 (disks=6/6).
+	let h0 = srv.HandleRequest(http.Request.New("GET", "/healthz"))
+	let r0 = srv.HandleRequest(http.Request.New("GET", "/readyz"))
+	t.Equal(h0.status, 200)
+	t.Equal(h0.body, "ok\n")
+	t.Equal(r0.status, 200)
+	t.Assert(r0.body.Contains("ready (disks=6/6)"))
+
+	// 2. Lose 2 disks (d4, d5) -> still within RS(4+2) quorum (4/6): /readyz stays 200 ready!
+	let d3 = path.Path.New(dir).Join("d3").AsString()
+	let d4 = path.Path.New(dir).Join("d4").AsString()
+	let d5 = path.Path.New(dir).Join("d5").AsString()
+	t.AssertOk(fs.RemoveAll(d4))
+	t.AssertOk(fs.RemoveAll(d5))
+	let rDegradedOk = srv.HandleRequest(http.Request.New("GET", "/readyz"))
+	t.Equal(rDegradedOk.status, 200)
+	t.Assert(rDegradedOk.body.Contains("ready (disks=4/6)"))
+
+	// 3. Lose 3rd disk (d3 -> 3/6 < RS_DATA_SHARDS=4): /healthz stays 200, /readyz MUST fail with 503!
+	t.AssertOk(fs.RemoveAll(d3))
+	let hAlive = srv.HandleRequest(http.Request.New("GET", "/healthz"))
+	let r503 = srv.HandleRequest(http.Request.New("GET", "/readyz"))
+	t.Equal(hAlive.status, 200)
+	t.Equal(r503.status, 503)
+	t.Assert(r503.body.Contains("degraded (disks=3/6)"))
+
+	// 4. Restore disks -> /readyz automatically recovers to 200 (disks=6/6).
+	t.AssertOk(fs.EnsureDir(d3))
+	t.AssertOk(fs.EnsureDir(d4))
+	t.AssertOk(fs.EnsureDir(d5))
+	let rRecovered = srv.HandleRequest(http.Request.New("GET", "/readyz"))
+	t.Equal(rRecovered.status, 200)
+	t.Assert(rRecovered.body.Contains("ready (disks=6/6)"))
+}
+
+@Test
+fun TestSGradeSigV4AndSecretLogRedactionVerification(t: ^testing.Test) {
+	let ak = "AKIASECRETACCESS99"
+	let sk = "TopSecretSigningKey!2027"
+	let sigHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	let sessTok = "deadbeefcafebabe11223344556677889900aabbccddeeff"
+
+	// 1. Authorization header redaction (preserves other lines, scrubs full SigV4 header value).
+	let rawHdrLog = "GET /bkt/k HTTP/1.1\r\nAuthorization: AWS4-HMAC-SHA256 Credential=" + ak +
+		"/20270102/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=" + sigHex +
+		"\r\nHost: 127.0.0.1:9000\r\n"
+	let redHdr = RedactSigV4Secrets(rawHdrLog)
+	t.Assert(redHdr.Contains("Authorization: [REDACTED]"))
+	t.Assert(!redHdr.Contains(ak))
+	t.Assert(!redHdr.Contains(sigHex))
+	t.Assert(redHdr.Contains("Host: 127.0.0.1:9000"))
+
+	// 2. Presigned URL redaction (scrubs X-Amz-Credential, X-Amz-Signature, X-Amz-Security-Token).
+	let presigned = PresignPathV4("GET", "/vault/doc.pdf", "127.0.0.1:9000", ak, sk, "us-east-1", 1760000000, 300) + "&X-Amz-Security-Token=FwoGZXIvYXdzEsecretToken"
+	let redUrl = RedactSigV4Secrets(presigned)
+	t.Assert(redUrl.Contains("X-Amz-Credential=[REDACTED]"))
+	t.Assert(redUrl.Contains("X-Amz-Signature=[REDACTED]"))
+	t.Assert(redUrl.Contains("X-Amz-Security-Token=[REDACTED]"))
+	t.Assert(!redUrl.Contains(ak))
+	t.Assert(!redUrl.Contains("FwoGZXIvYXdzEsecretToken"))
+
+	// 3. Inline SigV4 params, console session cookies, and password/secret tokens redacted; benign strings untouched.
+	let mixed = "Cookie: lin_s3_session=" + sessTok + "; password=" + sk + " secret_key=" + sk
+	let redMixed = RedactSigV4Secrets(mixed)
+	t.Assert(!redMixed.Contains(sessTok))
+	t.Assert(!redMixed.Contains(sk))
+	t.Assert(redMixed.Contains("lin_s3_session=[REDACTED]"))
+	t.Assert(redMixed.Contains("password=[REDACTED]"))
+	t.Assert(redMixed.Contains("secret_key=[REDACTED]"))
+	let benign = "/app-data/docs/hello.txt size=4096 healedShards=2"
+	t.Equal(RedactSigV4Secrets(benign), benign)
+
+	// 4. Audit WAL + audit ring redaction: secrets passed into RecordAudit MUST NOT appear in memory OR audit.wal!
+	let dir = t.TempDir()
+	let srv = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	srv.iam.RecordAudit(
+		"Credential=" + ak + "/20270102/us-east-1/s3/aws4_request",
+		"AuditRedactionProbe",
+		presigned,
+		"denied",
+		"Authorization: AWS4-HMAC-SHA256 Credential=" + ak + ", Signature=" + sigHex + " password=" + sk,
+	)
+	let events = srv.iam.RecentAuditEvents(1)
+	t.Equal(events.Len(), 1)
+	t.Assert(!events[0].actor.Contains(ak))
+	t.Assert(!events[0].resource.Contains(ak))
+	t.Assert(!events[0].detail.Contains(ak))
+	t.Assert(!events[0].detail.Contains(sigHex))
+	t.Assert(!events[0].detail.Contains(sk))
+	srv.Close()
+
+	let auditWalBytes = t.AssertOk(fs.ReadBytes(path.Path.New(dir).Join("audit.wal").AsString()))
+	let auditWalStr = String.FromBytes(auditWalBytes.AsSlice())
+	t.Assert(!auditWalStr.Contains(ak), "audit.wal must never leak SigV4 AccessKey inside Credential=")
+	t.Assert(!auditWalStr.Contains(sigHex), "audit.wal must never leak SigV4 Signature")
+	t.Assert(!auditWalStr.Contains(sk), "audit.wal must never leak plaintext secret/password")
+
+	// 5. SigV4 mismatch XML error response must never echo candidate signature or secret.
+	let srv2 = t.AssertOk(S3Server.New(FastDevConfig(t.TempDir())))
+	defer srv2.Close()
+	let now = time.SystemTime.Now().UnixSeconds()
+	let badReq = SignedReq("GET", "/", "", "", "ROOTKEY123", "WrongSecretValue!999", now)
+	let badErrResp = srv2.HandleRequest(badReq)
+	t.Equal(badErrResp.status, 403)
+	t.Assert(!badErrResp.body.Contains("WrongSecretValue!999"))
+	t.Assert(!badErrResp.body.Contains("SuperSecretPassword123!"))
+}
+
+@Test
+fun TestSGradePathTraversalAndInvalidBucketKeyRejection(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let srv = t.AssertOk(S3Server.New(FastDevConfig(dir)))
+	defer srv.Close()
+	let ak = "ROOTKEY123"
+	let sk = "SuperSecretPassword123!"
+	let now = time.SystemTime.Now().UnixSeconds()
+
+	t.Equal(srv.HandleRequest(SignedReq("PUT", "/safe-bucket", "", "", ak, sk, now)).status, 200)
+
+	// 1. Invalid bucket names rejected on PUT bucket (400 InvalidBucketName).
+	let badBuckets: List[String] = [
+		"ab",
+		"UPPERCASE",
+		"bad_under",
+		"-leading",
+		"trailing-",
+		"dot.name",
+		"a..b",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	]
+	for b in badBuckets {
+		t.Assert(ValidateBucketName(b).IsErr(), "ValidateBucketName must reject " + b)
+		let resp = srv.HandleRequest(SignedReq("PUT", "/" + b, "", "", ak, sk, now))
+		t.Equal(resp.status, 400, "PUT invalid bucket must return 400 for " + b)
+	}
+
+	// 2. Path traversal, encoded NUL/backslash, control bytes, and reserved internal suffixes rejected.
+	let badPaths: List[String] = [
+		"/safe-bucket/../escape.txt",
+		"/safe-bucket/%2e%2e/escape.txt",
+		"/safe-bucket/%2E%2E/%2e%2e/etc/passwd",
+		"/safe-bucket/nested/./escape.txt",
+		"/safe-bucket/a%00b.txt",
+		"/safe-bucket/a%5cb.txt",
+		"/safe-bucket/a%5Cb.txt",
+		"/safe-bucket/evil.shard",
+		"/safe-bucket/evil.meta.json",
+		"/safe-bucket/evil.tmp.123",
+	]
+	for p in badPaths {
+		let putResp = srv.HandleRequest(SignedReq("PUT", p, "", "evil-data", ak, sk, now))
+		t.Equal(putResp.status, 400, "PUT traversal/reserved key must fail closed with 400: " + p)
+		let mpResp = srv.HandleRequest(SignedReq("POST", p, "uploads=", "", ak, sk, now))
+		t.Equal(mpResp.status, 400, "InitiateMultipart traversal/reserved key must fail closed with 400: " + p)
+	}
+
+	// 3. Direct MultipartManager.Initiate rejects traversal keys and invalid buckets before creating staging dirs.
+	t.Assert(srv.multipart.Initiate(srv.store, "safe-bucket", "../escape.bin", PutObjectOptions{}).IsErr())
+	t.Assert(srv.multipart.Initiate(srv.store, "safe-bucket", "a//b.bin", PutObjectOptions{}).IsErr())
+	t.Assert(srv.multipart.Initiate(srv.store, "safe-bucket", "foo.shard", PutObjectOptions{}).IsErr())
+	t.Assert(srv.multipart.Initiate(srv.store, "BAD_BUCKET", "ok.bin", PutObjectOptions{}).IsErr())
+	t.Equal(srv.multipart.ActiveUploadCount(), 0)
+	t.Equal(t.AssertOk(srv.store.ListObjectsV2("safe-bucket", "", "", "", 100)).contents.Len(), 0)
+}

@@ -2,7 +2,7 @@ English | [简体中文](README.zh-CN.md)
 
 # lin-s3
 
-Production-grade, 100% pure-Lin S3-compatible object storage daemon (`v0.3.9`), powered by `smart-http ^0.2.0` L7 ingress (RFC 9112 request-smuggling defense, bounded streaming multipart uploads, unlimited keep-alive, and zero-leak `RequestCtxPool` SigV4 header zeroization), `k=4, m=2` Reed-Solomon erasure coding with SHA-256 bit-rot auto-healing and `fsync + rename` atomic durability, AWS SigV4 + Presigned URLs, Multipart Uploads, WORM Object Lock, TLS 1.3 (+ optional mTLS) & GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, WAL-persisted encrypted Argon2id/TOTP IAM, Prometheus metrics, and a zero-CDN `svg`/`icons`/`chart`/`loom-ui` Web Admin Console.
+Production-grade, 100% pure-Lin S3-compatible object storage daemon (`v0.3.10`), powered by `smart-http ^0.2.0` L7 ingress (RFC 9112 request-smuggling defense, bounded streaming multipart uploads, unlimited keep-alive, and zero-leak `RequestCtxPool` SigV4 header zeroization), `k=4, m=2` Reed-Solomon erasure coding with SHA-256 bit-rot auto-healing and `fsync + rename` atomic durability, AWS SigV4 + Presigned URLs, Multipart Uploads, WORM Object Lock, TLS 1.3 (+ optional mTLS) & GM/T 0024 SM2 dual-certificate TLCP 1.1 termination, WAL-persisted encrypted Argon2id/TOTP IAM, Prometheus metrics, and a zero-CDN `svg`/`icons`/`chart`/`loom-ui` Web Admin Console.
 
 ## Installation
 
@@ -10,7 +10,7 @@ Requires **Lin `>=0.22.0`**.
 
 ```toml
 [dependencies]
-lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.9" }
+lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.10" }
 ```
 
 ## Architecture & Directory Layout (`src/` Acyclic DAG)
@@ -33,7 +33,7 @@ lin-s3/
     └── ingress/smart_ingress.lin # smart-http ^0.2.0 S3 HTTP/TLS/TLCP streaming ingress adapter
 ```
 
-## Features (v0.3.9)
+## Features (v0.3.10)
 
 - **High-Performance `smart-http ^0.2.0` S3 Ingress (`src/ingress/smart_ingress.lin`)**:
   - `SmartS3Server` (`BindHttp`, `BindTls`, `BindTlcp`), `SmartS3Handler` (`smart_http.HttpHandler`), and `S3StreamUploadDispatcher` (`smart_http.StreamBodyHandlerFn`).
@@ -53,9 +53,9 @@ lin-s3/
 - **Reed-Solomon `k=4, m=2` Erasure Coding & Self-Healing (`src/storage/erasure_store.lin`)**:
   - Splits objects into 4 data + 2 parity shards across `d0..d5` using `lin-community/erasure` (`GF(2^8)` SIMD Reed-Solomon) with per-shard SHA-256 digests, `storage` CRC32C checksums, crash-safe `fsync + rename` atomic writes, and startup orphan `.tmp.*` purge.
   - Tolerates up to 2 simultaneous faults (missing or bit-rotted shards) with transparent reconstruction and on-demand/auto self-healing (`HealObject`, `HealBucket`).
-- **AWS SigV4, Presigned URLs, S3 HTTP API, WORM & Multipart Upload (`src/auth/sigv4.lin`, `src/api/s3_api.lin`, `src/storage/multipart.lin`)**:
-  - Full canonical request, `x-amz-content-sha256` / `UNSIGNED-PAYLOAD`, ±15 minute clock-skew window, `X-Amz-Expires` (`1..604800s`), constant-time signature verification.
-  - Buckets (`ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket` `409`, `ListObjectsV2`), Objects (`PutObject` with `magic-mime` & WORM `COMPLIANCE`/`GOVERNANCE` immutability on `PUT`/`DELETE`/`Multipart`, `GetObject` with `Range` `206`/`416` & `If-None-Match` `304`, `HeadObject`, `DeleteObject`), UUIDv7 Multipart Upload, and `/healthz`, `/readyz`, `/metrics` (Prometheus).
+- **AWS SigV4, Presigned URLs, S3 HTTP API, WORM & Multipart Upload (`src/auth/sigv4.lin`, `src/auth/redact.lin`, `src/api/s3_api.lin`, `src/storage/multipart.lin`)**:
+  - Full canonical request, `x-amz-content-sha256` / `UNSIGNED-PAYLOAD`, ±15 minute clock-skew window, `X-Amz-Expires` (`1..604800s`), constant-time signature verification, and automatic SigV4 credential/signature/cookie/secret redaction (`RedactSigV4Secrets`) applied to all `audit.wal` & in-memory audit events.
+  - Buckets (`ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket` `409`, `ListObjectsV2`), Objects (`PutObject` with `magic-mime` & WORM `COMPLIANCE`/`GOVERNANCE` immutability on `PUT`/`DELETE`/`Multipart`, `GetObject` with `Range` `206`/`416` & `If-None-Match` `304`, `HeadObject`, `DeleteObject`), UUIDv7 Multipart Upload with startup orphan-staging purge and per-part on-disk SHA-256 verification on `Complete`, and `/healthz`, `/readyz` (RS quorum-aware `200`/`503`), `/metrics` (Prometheus).
 
 ## Quick Start
 
@@ -96,17 +96,19 @@ lin run ./cmd/lin-s3 -- \
 
 > Note: TLCP SM2 private keys (`--tlcp-sign-key` / `--tlcp-enc-key`) expect 32 raw scalar bytes; certificates accept DER or single-block PEM.
 
-## Verification & Benchmarks (v0.3.9)
+## Verification & Benchmarks (v0.3.10)
 
 Verified on `aarch64-macos` with `lin 0.22.0`:
 
-- **Static Checks**: `lin fmt --check .` OK; `lin check --deny-warnings --include-tests .`, `lin check --target x86_64-linux --deny-warnings .`, and `lin check --deny-warnings cmd/lin-s3` all `0` warnings.
-- **Test Matrix (`lin test --no-cache`)**: `27/27` passing across default, `--opt speed`, and `--race` — covering concurrent keep-alive `smart-http` S3 CRUD, bounded streaming/chunked Multipart Upload, RS(4+2) physical bit-rot auto-healing and crash-recovery/orphan-`.tmp`/truncated-shard fail-closed tests, RFC 9112 smuggling & `413` caps, SigV4 `Authorization` pool zeroization, TLS 1.3 + mTLS, real SM2 dual-certificate TLCP 1.1 (`ECC_SM4_GCM_SM3` & `ECC_SM4_CBC_SM3` + mTLS + KeyUsage enforcement), and zero-CDN CSP-nonce console SVG/icon/chart rendering.
-- **Micro-Benchmarks (`lin bench --opt speed --samples 3 --time 100ms .`)**:
-  - `BenchSigV4SignAndVerify`: `7.0 us` (`6.0 MB/s`, `1 alloc`)
-  - `BenchConsoleInlineSvgChartsAndIcons`: `31.4 us`
-  - `BenchSmartHttpS3IngressConnEngineZeroize`: `5.2 us` (`28.2 MB/s`)
-  - `BenchErasure4_2EncodeAndCrc32c1MB`: `150.7 us` (`6.48 GB/s`, `0 B / 0 allocs`)
+- **Static Checks**: `lin fmt --check .` OK; `lin check --deny-warnings --include-tests .`, `lin check --target x86_64-linux --deny-warnings .`, and `lin check --deny-warnings cmd/lin-s3` all `0` warnings; `lin semver-check --rev 0.3.9 .` reports `0 breaking`.
+- **Test Matrix (`lin test --no-cache`)**: `32/32` passing across default, `--opt speed`, and `--race` — covering concurrent keep-alive `smart-http` S3 CRUD, bounded streaming/chunked Multipart Upload, corrupt-ETag / mismatched-part-ETag / on-disk bit-rotted staged-part rejection, partial/aborted multipart cleanup & crash-restart orphan purge, `/healthz` & `/readyz` quorum `200`/`503` transitions, SigV4/secret `audit.wal` redaction (`RedactSigV4Secrets`), path-traversal/invalid-bucket-key fail-closed rejection, RS(4+2) physical bit-rot auto-healing and crash-recovery tests, RFC 9112 smuggling & `413` caps, SigV4 `Authorization` pool zeroization, TLS 1.3 + mTLS, real SM2 dual-certificate TLCP 1.1 (`ECC_SM4_GCM_SM3` & `ECC_SM4_CBC_SM3` + mTLS + KeyUsage enforcement), and zero-CDN CSP-nonce console SVG/icon/chart rendering.
+- **Micro-Benchmarks (`lin bench --opt speed --samples 3 --time 100ms .`, Lin 0.22.0)**:
+  - `BenchSigV4SignAndVerify`: `8.5 us` median (`4.9 MB/s`, `45 B / 1 alloc`)
+  - `BenchConsoleInlineSvgChartsAndIcons`: `34.2 us` median (`14.9 KB / 35 allocs`)
+  - `BenchSmartHttpS3IngressConnEngineZeroize`: `5.9 us` median (`24.6 MB/s`, `1.4 KB / 14 allocs`)
+  - `BenchErasure4_2EncodeAndCrc32c1MB`: `213.1 us` median (`4.58 GB/s`, `0 B / 0 allocs`)
+- **Concurrent Stress & Fault-Injection Soak (`63.07s`, 8 concurrent TCP keep-alive workers, `--opt speed`, `aarch64-macos`)**:
+  - `76,284` live SigV4 S3 requests (`1,209 ops/sec`, `231.11 MiB` payload transferred), `p50=1.37 ms`, `p95=27.70 ms`, `p99=48.10 ms`, peak RSS `49.05 MiB`, `0` unexpected errors/panics/leaks; verified `2,378` corrupt-ETag rejections + recoveries, `2,378` missing-part rejections, `2,378` partial-upload abort cleanups, `598` live RS(4+2) shard-loss + bit-rot auto-heals, `1,192` path-traversal blocks, `2,384` `/healthz`+`/readyz` checks + degraded `503->200` transition, and `0` `audit.wal` secret leaks. (24h `x86_64-linux` soak not run in this release.)
 
 ## Notes
 

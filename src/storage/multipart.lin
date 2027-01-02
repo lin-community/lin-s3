@@ -171,12 +171,31 @@ def MultipartManager {
 			.Ok(_) => {}
 			.Err(e) => return .Err(s3_core.S3Error.Internal("failed to create multipart staging dir: " + e.ToString()))
 		}
+		// Purge orphaned partial upload staging directories left behind by prior crashes/restarts.
+		if let .Ok(entries) = fs.ListEntries(dir) {
+			for name in entries {
+				_ = fs.RemoveAll(path.Path.New(dir).Join(name).AsString())
+			}
+		}
 		let empty: Map[String, MultipartUpload] = [:]
 		.Ok(MultipartManager{
 			stagingDir: dir
 			uploads: sync.RwLock[Map[String, MultipartUpload]].New(empty)
 			maxObjectBytes: box atomic.I64.New(maxObjectBytes)
 		})
+	}
+
+	/// Returns the number of currently active in-progress multipart uploads.
+	pub fun ActiveUploadCount(self) -> I64 {
+		var rg = self.uploads.Read()
+		let n = rg.Get().Len()
+		rg.Unlock()
+		n
+	}
+
+	/// Returns the multipart staging root directory (`<dataDir>/.multipart`).
+	pub fun StagingDir(self) -> String {
+		self.stagingDir
 	}
 
 	/// Returns the active maximum part/object size limit in bytes.
@@ -316,14 +335,24 @@ def MultipartManager {
 			mpLimit
 		}
 		var totalSize: I64 = 0
+		var prevPartNum: I64 = 0
 		let hashConcat = StringBuilder.New()
 		let partPaths = List[String].WithCapacity(requestedParts.Len())
+		let expectedHashes = List[String].WithCapacity(requestedParts.Len())
 		for spec in requestedParts {
+			if spec.partNumber < 1 || spec.partNumber > MAX_MULTIPART_PARTS {
+				return .Err(s3_core.S3Error.BadRequest("InvalidPart", "invalid part number: " + spec.partNumber.ToString()))
+			}
+			if spec.partNumber <= prevPartNum {
+				return .Err(s3_core.S3Error.BadRequest("InvalidPartOrder", "parts must be listed in ascending PartNumber order"))
+			}
+			prevPartNum = spec.partNumber
 			let staged = match up.parts.Get(spec.partNumber) {
 				.Some(p) => p
 				.None => return .Err(s3_core.S3Error.BadRequest("InvalidPart", "part not found: " + spec.partNumber.ToString()))
 			}
-			if staged.etag != spec.etag {
+			let reqEtag = NormalizeEtagToken(spec.etag)
+			if staged.etag != reqEtag {
 				return .Err(s3_core.S3Error.BadRequest("InvalidPart", "ETag mismatch for part " + spec.partNumber.ToString()))
 			}
 			if maxBytes - totalSize < staged.size {
@@ -332,12 +361,13 @@ def MultipartManager {
 			totalSize += staged.size
 			hashConcat.Append(staged.etag)
 			partPaths.Push(self.PartPath(uploadId, spec.partNumber))
+			expectedHashes.Push(staged.etag)
 		}
 
 		let compositeEtag = "\"" + hash.Sha256Hex(hashConcat.Build().Bytes()).Slice(0, 32) + "-" +
 			requestedParts.Len().ToString() + "\""
-		// Stream staged part files directly into RS shards without allocating a duplicate combined buffer.
-		let meta = try store.PutObjectFromFiles(bucket, key, partPaths, totalSize, PutObjectOptions{
+		// Stream staged part files directly into RS shards while verifying each part's on-disk SHA-256.
+		let meta = try store.PutObjectFromVerifiedParts(bucket, key, partPaths, expectedHashes, totalSize, PutObjectOptions{
 			contentType: up.contentType
 			customMeta: up.customMeta
 			retainUntilUnix: up.retainUntilUnix

@@ -1,0 +1,134 @@
+//! SigV4 credential, signature, Authorization header, and session/secret log redaction helpers.
+
+import std.strings
+
+@NoGC
+fun RedactToLower(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		return b + 32u8
+	}
+	b
+}
+
+@NoGC
+fun IsRedactIdentByte(b: U8) -> Bool {
+	(b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-'
+}
+
+@NoGC
+fun IsRedactValueStop(b: U8) -> Bool {
+	b == b'&' || b == b',' || b == b';' || b == b' ' || b == b'\t' || b == b'\r' ||
+		b == b'\n' || b == b'"' || b == b'\'' || b == b')'
+}
+
+@NoGC
+fun MatchLowerAt(bs: Slice[U8], pos: I64, lowerPat: Slice[U8]) -> Bool {
+	let pn = lowerPat.Len()
+	if pos + pn > bs.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < pn {
+		if RedactToLower(bs[pos + i]) != lowerPat[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun MatchSensitiveKeyEqLen(bs: Slice[U8], pos: I64) -> I64 {
+	if MatchLowerAt(bs, pos, b"x-amz-security-token=") {
+		return 21
+	}
+	if MatchLowerAt(bs, pos, b"x-amz-credential=") {
+		return 17
+	}
+	if MatchLowerAt(bs, pos, b"x-amz-signature=") {
+		return 16
+	}
+	if MatchLowerAt(bs, pos, b"lin_s3_session=") {
+		return 15
+	}
+	if MatchLowerAt(bs, pos, b"credential=") {
+		return 11
+	}
+	if MatchLowerAt(bs, pos, b"secret_key=") {
+		return 11
+	}
+	if MatchLowerAt(bs, pos, b"signature=") {
+		return 10
+	}
+	if MatchLowerAt(bs, pos, b"secretkey=") {
+		return 10
+	}
+	if MatchLowerAt(bs, pos, b"password=") {
+		return 9
+	}
+	if MatchLowerAt(bs, pos, b"secret=") {
+		return 7
+	}
+	0
+}
+
+/// Redacts AWS SigV4 credentials, signatures, `Authorization` headers, console session cookies,
+/// and secret/password key-value tokens from log lines, audit fields, or URLs.
+pub fun RedactSigV4Secrets(input: String) -> String {
+	let bs = input.Bytes()
+	let n = bs.Len()
+	if n < 7 {
+		return input
+	}
+
+	// Fast check: return original string unchanged (0 allocations) if no sensitive token appears.
+	var found = false
+	var scan: I64 = 0
+	for scan < n {
+		let atBoundary = scan == 0 || !IsRedactIdentByte(bs[scan - 1])
+		if atBoundary {
+			if MatchLowerAt(bs, scan, b"authorization:") || MatchSensitiveKeyEqLen(bs, scan) > 0 {
+				found = true
+				break
+			}
+		}
+		scan += 1
+	}
+	if !found {
+		return input
+	}
+
+	let sb = StringBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let atBoundary = i == 0 || !IsRedactIdentByte(bs[i - 1])
+		if atBoundary && MatchLowerAt(bs, i, b"authorization:") {
+			sb.AppendSlice(bs[i..i + 14])
+			i += 14
+			if i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+				sb.AppendByte(bs[i])
+				i += 1
+			}
+			for i < n && bs[i] != b'\r' && bs[i] != b'\n' {
+				i += 1
+			}
+			sb.Append("[REDACTED]")
+			continue
+		}
+		if atBoundary {
+			let keyEqLen = MatchSensitiveKeyEqLen(bs, i)
+			if keyEqLen > 0 {
+				sb.AppendSlice(bs[i..i + keyEqLen])
+				i += keyEqLen
+				for i < n && !IsRedactValueStop(bs[i]) {
+					i += 1
+				}
+				sb.Append("[REDACTED]")
+				continue
+			}
+		}
+		sb.AppendByte(bs[i])
+		i += 1
+	}
+	sb.Build()
+}

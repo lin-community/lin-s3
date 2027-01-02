@@ -2,7 +2,7 @@
 
 # lin-s3
 
-生产级 100% 纯 Lin S3 兼容对象存储系统（`v0.3.9`），接入 `smart-http ^0.2.0` 高性能 L7 接入层（严格 RFC 9112 防走私、有界流式分段上传、无限长连接与 `RequestCtxPool` 零泄漏 SigV4 授权头显式清零），内置 `k=4, m=2` Reed-Solomon 纠删码、SHA-256 Bit-rot 自动检测与自愈、`fsync + rename` 原子持久化、AWS SigV4 与预签名 URL、分段上传、WORM 对象锁、原生 TLS 1.3（含双向 mTLS）与国密 GM/T 0024 SM2 双证书 TLCP 1.1 终结、WAL 加密持久化 Argon2id/TOTP IAM、Prometheus 指标与零 CDN `svg`/`icons`/`chart`/`loom-ui` Web 管理后台。
+生产级 100% 纯 Lin S3 兼容对象存储系统（`v0.3.10`），接入 `smart-http ^0.2.0` 高性能 L7 接入层（严格 RFC 9112 防走私、有界流式分段上传、无限长连接与 `RequestCtxPool` 零泄漏 SigV4 授权头显式清零），内置 `k=4, m=2` Reed-Solomon 纠删码、SHA-256 Bit-rot 自动检测与自愈、`fsync + rename` 原子持久化、AWS SigV4 与预签名 URL、分段上传、WORM 对象锁、原生 TLS 1.3（含双向 mTLS）与国密 GM/T 0024 SM2 双证书 TLCP 1.1 终结、WAL 加密持久化 Argon2id/TOTP IAM、Prometheus 指标与零 CDN `svg`/`icons`/`chart`/`loom-ui` Web 管理后台。
 
 ## 安装
 
@@ -10,7 +10,7 @@
 
 ```toml
 [dependencies]
-lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.9" }
+lin_s3 = { pkg = "lin-community/lin-s3", version = "^0.3.10" }
 ```
 
 ## 分层目录结构（`src/` 无环 DAG）
@@ -33,7 +33,7 @@ lin-s3/
     └── ingress/smart_ingress.lin # smart-http ^0.2.0 S3 HTTP/TLS/TLCP 流式接入适配层
 ```
 
-## 核心能力（v0.3.9）
+## 核心能力（v0.3.10）
 
 - **`smart-http ^0.2.0` 高性能 S3 L7 接入层（`src/ingress/smart_ingress.lin`）**：
   - 提供 `SmartS3Server`（`BindHttp`、`BindTls`、`BindTlcp`）、`SmartS3Handler`（实现 `smart_http.HttpHandler`）与 `S3StreamUploadDispatcher`（有界流式请求体分发器）。
@@ -50,7 +50,7 @@ lin-s3/
 - **动态子 IAM AccessKey 加密 WAL 持久化（`src/auth/iam.lin`）**：
   - 子密钥的创建、启停与吊销经 `storage.WalWriter` 先落盘 `sync` 至 `<dataDir>/iam.wal`，使用 AES-256-GCM（12B 随机 nonce + `op|accessKey` AAD，临时轮密钥经 `cipher.Zeroize()` 立即清零）加密存储；零硬编码密码（`prod` 模式 fail-closed）、Argon2id + 原子防重放 TOTP、有界会话（`MAX_CONSOLE_SESSIONS = 1024`）与 CRC32C `audit.wal`。
 - **`k=4, m=2` Reed-Solomon 纠删码与 Bit-rot 自愈（`src/storage/erasure_store.lin`）**：将对象切分为 4 数据片 + 2 校验片经 `fsync + rename` 原子落盘至 `d0..d5`（重启自动清理孤儿 `.tmp.*` 临时文件），容忍任意 2 盘缺片或静默字节翻转并支持读取自动重建与按需自愈。
-- **AWS SigV4、预签名 URL、S3 HTTP API、WORM 与分段上传**：完整覆盖桶/对象/分段上传、`Range` 206/416、`If-None-Match` 304 与 WORM（`PUT`/`DELETE`/`Multipart` 均防覆盖），所有 XML 经 `xml.XmlWriter` 严格转义输出，并提供 `/healthz`、`/readyz`、`/metrics`。
+- **AWS SigV4、预签名 URL、S3 HTTP API、WORM 与分段上传**：完整覆盖桶/对象/分段上传（启动自动清理孤儿暂存目录、完成合并时校验每分段磁盘 SHA-256）、`Range` 206/416、`If-None-Match` 304 与 WORM（`PUT`/`DELETE`/`Multipart` 均防覆盖），提供 SigV4 凭据/签名/会话脱敏（`RedactSigV4Secrets`）并自动应用于 `audit.wal` 审计日志，所有 XML 经 `xml.XmlWriter` 严格转义输出，并提供 `/healthz`、`/readyz`（感知 RS 多数派健康度返回 `200`/`503`）、`/metrics`。
 
 ## 快速启动
 
@@ -70,17 +70,19 @@ lin run ./cmd/lin-s3 -- \
 
 如需同时启用国密 TLCP 1.1 监听，可额外指定 `--tlcp-listen 0.0.0.0:9444` 及 `--tlcp-sign-cert`/`--tlcp-sign-key`/`--tlcp-enc-cert`/`--tlcp-enc-key`（私钥为 32 字节原始 SM2 标量）。
 
-## 验证与基准（v0.3.9）
+## 验证与基准（v0.3.10）
 
 验证环境：`aarch64-macos`（`lin 0.22.0`）：
 
-- **静态检查**：`lin fmt --check .` 通过；`lin check --deny-warnings --include-tests .`、`lin check --target x86_64-linux --deny-warnings .` 与 `lin check --deny-warnings cmd/lin-s3` 均 `0` 告警。
-- **测试矩阵（`lin test --no-cache`）**：默认、`--opt speed`、`--race` 全部 `27/27` 通过，覆盖 `smart-http` 并发长连接 S3 CRUD、有界流式/分块 Multipart Upload、RS(4+2) 物理缺片+比特翻转回环自愈与崩溃恢复/孤儿 `.tmp` 清理/截断分片 fail-closed 测试、RFC 9112 防走私与 `413` 上限、SigV4 `Authorization` 池清零、TLS 1.3 + mTLS、真实国密 SM2 双证书 TLCP 1.1（`ECC_SM4_GCM_SM3` 与 `ECC_SM4_CBC_SM3` + mTLS + KeyUsage 校验）以及零 CDN CSP Nonce 控制台 SVG/图标/图表渲染。
-- **微基准（`lin bench --opt speed --samples 3 --time 100ms .`）**：
-  - `BenchSigV4SignAndVerify`：`7.0 us`（`6.0 MB/s`，`1 alloc`）
-  - `BenchConsoleInlineSvgChartsAndIcons`：`31.4 us`
-  - `BenchSmartHttpS3IngressConnEngineZeroize`：`5.2 us`（`28.2 MB/s`）
-  - `BenchErasure4_2EncodeAndCrc32c1MB`：`150.7 us`（`6.48 GB/s`，`0 B / 0 allocs`）
+- **静态检查**：`lin fmt --check .` 通过；`lin check --deny-warnings --include-tests .`、`lin check --target x86_64-linux --deny-warnings .` 与 `lin check --deny-warnings cmd/lin-s3` 均 `0` 告警；`lin semver-check --rev 0.3.9 .` 为 `0 breaking`。
+- **测试矩阵（`lin test --no-cache`）**：默认、`--opt speed`、`--race` 全部 `32/32` 通过，覆盖 `smart-http` 并发长连接 S3 CRUD、有界流式/分块 Multipart Upload、损坏/错配 ETag 与磁盘 bit-rot 分段拒绝、未完成/中止分段上传清理与重启孤儿回收、`/healthz` & `/readyz` 多数派 `200`/`503` 探针切换、SigV4 凭据与密钥 `audit.wal` 日志脱敏（`RedactSigV4Secrets`）、路径穿越与非法桶/键名 fail-closed 拦截、RS(4+2) 物理缺片+比特翻转回环自愈与崩溃恢复测试、RFC 9112 防走私与 `413` 上限、SigV4 `Authorization` 池清零、TLS 1.3 + mTLS、真实国密 SM2 双证书 TLCP 1.1 以及零 CDN CSP Nonce 控制台 SVG/图标/图表渲染。
+- **微基准（`lin bench --opt speed --samples 3 --time 100ms .`，Lin 0.22.0）**：
+  - `BenchSigV4SignAndVerify`：`8.5 us` 中位数（`4.9 MB/s`，`45 B / 1 alloc`）
+  - `BenchConsoleInlineSvgChartsAndIcons`：`34.2 us` 中位数（`14.9 KB / 35 allocs`）
+  - `BenchSmartHttpS3IngressConnEngineZeroize`：`5.9 us` 中位数（`24.6 MB/s`，`1.4 KB / 14 allocs`）
+  - `BenchErasure4_2EncodeAndCrc32c1MB`：`213.1 us` 中位数（`4.58 GB/s`，`0 B / 0 allocs`）
+- **并发压测与故障注入（`63.07s`，8 并发 TCP 长连接，`--opt speed`，`aarch64-macos`）**：
+  - 完成 `76,284` 次真实 SigV4 S3 请求（`1,209 ops/sec`，`231.11 MiB` 数据吞吐），`p50=1.37 ms`、`p95=27.70 ms`、`p99=48.10 ms`，峰值 RSS `49.05 MiB`，`0` 异常错误/崩溃/泄漏；注入并验证 `2,378` 次损坏 ETag 拒绝与恢复、`2,378` 次缺段拒绝、`2,378` 次中止分段清理、`598` 次 RS(4+2) 物理缺片+翻转自愈、`1,192` 次路径穿越拦截、`2,384` 次 `/healthz`+`/readyz` 探针与降级 `503->200` 恢复，以及 `0` `audit.wal` 密钥泄漏。（本版本未运行 24h `x86_64-linux` 长稳测试。）
 
 ## 说明
 

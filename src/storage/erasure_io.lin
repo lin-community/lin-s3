@@ -213,6 +213,18 @@ def ErasureStore {
 		totalSize: I64,
 		opts: PutObjectOptions,
 	) -> ObjectMeta ! s3_core.S3Error {
+		self.PutObjectFromVerifiedParts(bucket, key, partPaths, [], totalSize, opts)
+	}
+
+	internal fun PutObjectFromVerifiedParts(
+		self,
+		bucket: String,
+		key: String,
+		partPaths: List[String],
+		expectedPartSha256: List[String],
+		totalSize: I64,
+		opts: PutObjectOptions,
+	) -> ObjectMeta ! s3_core.S3Error {
 		try s3_core.ValidateBucketName(bucket)
 		try ValidateObjectKey(key)
 		if totalSize < 0 {
@@ -256,17 +268,26 @@ def ErasureStore {
 		var shaHasher = hash.Sha256Hasher.New()
 		var crc32c: U32 = 0u32
 		var written: I64 = 0
+		let verifyParts = expectedPartSha256.Len() == partPaths.Len() && expectedPartSha256.Len() > 0
 
+		var partIdx: I64 = 0
 		for partPath in partPaths {
 			let partBytes = match fs.ReadBytes(partPath) {
 				.Ok(bs) => bs
 				.Err(e) => return .Err(s3_core.S3Error.Internal("failed to read staged part: " + e.ToString()))
 			}
 			let pLen = partBytes.Len()
+			let pSlice = partBytes.AsSlice()
+			if verifyParts && !Sha256MatchesHex(pSlice, expectedPartSha256[partIdx]) {
+				return .Err(s3_core.S3Error.BadRequest(
+					"InvalidPart",
+					"staged part digest mismatch for part index " + partIdx.ToString(),
+				))
+			}
 			if totalSize - written < pLen {
 				return .Err(s3_core.S3Error.Internal("staged part bytes exceeded declared multipart totalSize"))
 			}
-			let pSlice = partBytes.AsSlice()
+			partIdx += 1
 			crc32c = storage.Crc32cUpdate(crc32c, pSlice)
 			if needSha {
 				shaHasher.Update(pSlice)

@@ -148,15 +148,16 @@ def IamManager {
 	// --- Append-Only WAL Audit Log ---
 
 	/// Appends an audit event to the CRC32C-protected WAL (`audit.wal`) and in-memory ring.
+	/// Automatically redacts SigV4 credentials, signatures, `Authorization` headers, and secrets.
 	pub fun RecordAudit(self, actor: String, action: String, resource: String, outcome: String, detail: String) {
 		let now = time.SystemTime.Now().UnixSeconds()
 		let ev = AuditEvent{
 			timestampIso: s3_core.FormatIso8601Utc(now)
-			actor: actor
+			actor: RedactSigV4Secrets(actor)
 			action: action
-			resource: resource
+			resource: RedactSigV4Secrets(resource)
 			outcome: outcome
-			detail: detail
+			detail: RedactSigV4Secrets(detail)
 		}
 		let m: Map[String, json.Value] = [:]
 		m.Set("ts", .Str(ev.timestampIso))
